@@ -726,6 +726,8 @@ final class RadioModel {
     // MARK: From the session's thread
 
     fileprivate func received(_ rds: Rds) {
+        // Late, from the station before.
+        guard abs(rds.stationHz - stationHz) < 1_000 else { return }
         self.rds = rds
         nameListedStation(rds)
     }
@@ -748,7 +750,9 @@ final class RadioModel {
         }
         var station = stations[index]
         let pi = rds.pi == 0 ? nil : rds.pi
-        let stale = station.name == nil || station.name!.contains("\u{FFFD}") || (pi != nil && station.pi != pi)
+        // Another PI renames it only if both are known.
+        let stale = station.name == nil || station.name!.contains("\u{FFFD}")
+            || (pi != nil && station.pi != nil && station.pi != pi)
         guard stale else { return }
         station.name = name
         station.pi = pi ?? station.pi
