@@ -1,0 +1,27 @@
+# Radio's Rust libraries in one static library (one Rust runtime): each
+# binding crate stays in its repository. Built by scripts/build-ffi.sh.
+[package]
+name = "radio-ffi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+name = "radio_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+
+[dependencies]
+desperado-ffi = { path = "../../desperado/crates/desperado-ffi" }
+uniffi = { version = "0.33", features = ["cli"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+# Not stripped: the bindings are generated from the library's metadata.
+strip = false
+
+[workspace]

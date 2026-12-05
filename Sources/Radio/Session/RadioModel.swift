@@ -1,0 +1,565 @@
+import AppKit
+import Desperado
+import Foundation
+import Observation
+
+/// What is listened to: a recording, or an SDR plugged in.
+enum RadioSource: Hashable {
+    case file(URL)
+    case device(Int) // its USB location
+
+    var title: String {
+        switch self {
+        case let .file(url): url.lastPathComponent
+        case .device: "SDR"
+        }
+    }
+}
+
+/// Tuner gain, as the controls set it.
+enum SdrGain: Equatable {
+    case auto
+    case manual(Double)
+    case stages(lna: Double, mixer: Double, vga: Double)
+
+    var setting: GainSetting {
+        switch self {
+        case .auto: .auto
+        case let .manual(db): .manual(db: db)
+        case let .stages(lna, mixer, vga): .stages(lna: lna, mixer: mixer, vga: vga)
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class RadioModel {
+    let usb = UsbMonitor()
+
+    /// Recordings opened, newest last (remembered).
+    private(set) var recordings: [URL] = []
+    var selection: RadioSource?
+
+    // The session
+    private(set) var running = false
+    private(set) var sampleRate: UInt32 = 0
+    private(set) var centerHz = 0.0
+    private(set) var stationHz = 0.0
+    private(set) var rds: Rds?
+    // DAB
+    private(set) var ensemble: DabEnsemble?
+    private(set) var dabService: UInt32?
+    private(set) var dls: String?
+    private(set) var reception: DabReception?
+    private(set) var slide: NSImage?
+    private(set) var levelDbfs: Float = -120
+    /// A recording's time reached (seconds since 1970).
+    private(set) var time: Double?
+    /// A recording's position and length (seconds).
+    private(set) var position: Double?
+    private(set) var duration: Double?
+    private(set) var paused = false
+    var stereo = true {
+        didSet { try? session?.setStereo(stereo: stereo) }
+    }
+    private(set) var gain: SdrGain = .auto
+    private(set) var error: String?
+    /// What is going on besides decoding (an iCloud download).
+    private(set) var notice: String?
+    let waterfall = Waterfall()
+
+    /// The band the source covers, and so the decoder.
+    enum Band: Equatable {
+        case fm, dab, other
+        init(centerHz: Double) {
+            switch centerHz {
+            case 76e6...108.5e6: self = .fm
+            case 174e6...240e6: self = .dab
+            default: self = .other
+            }
+        }
+    }
+
+    /// The station's band (for recordings, the capture's).
+    var band: Band { Band(centerHz: stationHz) }
+
+    static let dabChannels = Desperado.dabChannels()
+
+    /// The DAB channel nearest to a frequency.
+    static func dabChannel(near hz: Double) -> DabChannel? {
+        dabChannels.min { abs($0.frequencyHz - hz) < abs($1.frequencyHz - hz) }
+    }
+
+    /// The channel received (DAB band).
+    var dabChannel: DabChannel? { band == .dab ? Self.dabChannel(near: stationHz) : nil }
+
+    /// Recordings in iCloud not on this Mac yet ("dataless"): reading them
+    /// would wait on the download, chunk after chunk.
+    static func isInCloudOnly(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]),
+              values.isUbiquitousItem == true else { return false }
+        return values.ubiquitousItemDownloadingStatus != .current
+    }
+
+    @ObservationIgnored private var downloadTimer: Timer?
+
+    // Recording
+    private(set) var iqRecording: String?
+    private(set) var audioRecording: URL?
+    private(set) var lastRecorded: String?
+
+    @ObservationIgnored private var session: RadioSession?
+    @ObservationIgnored private let player = AudioPlayer()
+    @ObservationIgnored private var bridge: SessionBridge?
+    @ObservationIgnored private var liveTimer: Timer?
+
+    /// Where recordings go: `~/Documents/data/radio/<year>/`.
+    static var recordingsFolder: URL {
+        let year = Calendar(identifier: .gregorian).component(.year, from: Date())
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/data/radio/\(year)")
+    }
+
+    init() {
+        recordings = (UserDefaults.standard.stringArray(forKey: "recordings") ?? [])
+            .map(URL.init(fileURLWithPath:))
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    // MARK: Sources
+
+    func open(_ urls: [URL]) {
+        for url in urls where captureInfo(path: url.path) != nil && !recordings.contains(url) {
+            recordings.append(url)
+        }
+        UserDefaults.standard.set(recordings.map(\.path), forKey: "recordings")
+        if let last = urls.last(where: { captureInfo(path: $0.path) != nil }) {
+            select(.file(last))
+        } else if let first = urls.first {
+            error = "\(first.lastPathComponent): sample rate and centre unknown (a GQRX, RTL-SDR, Airspy or iq_ name)"
+        }
+    }
+
+    func forget(_ url: URL) {
+        if selection == .file(url) { stop(); selection = nil }
+        recordings.removeAll { $0 == url }
+        UserDefaults.standard.set(recordings.map(\.path), forKey: "recordings")
+    }
+
+    func select(_ source: RadioSource) {
+        guard source != selection else { return }
+        stop()
+        selection = source
+        switch source {
+        case let .file(url):
+            if let info = captureInfo(path: url.path) {
+                sampleRate = info.sampleRate
+                centerHz = info.centerHz
+                time = info.start
+                position = 0
+                duration = Self.isInCloudOnly(url) ? nil
+                    : recordingDuration(path: url.path, sampleRate: info.sampleRate, format: info.format)
+                clearStation()
+                // A DAB recording: the channel its name gives, else the nearest.
+                let named = url.deletingPathExtension().lastPathComponent.uppercased()
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                    .lazy.compactMap { part in Self.dabChannels.first { $0.name == part } }.first
+                if Band(centerHz: info.centerHz) == .dab {
+                    stationHz = (named ?? Self.dabChannel(near: info.centerHz))?.frequencyHz ?? info.centerHz
+                } else {
+                    stationHz = info.centerHz
+                }
+            }
+        case .device:
+            position = nil
+            duration = nil
+            clearStation()
+            if band == .dab, let channel = dabChannel {
+                stationHz = channel.frequencyHz
+                sampleRate = isRTL ? 2_048_000 : 2_500_000
+                centerHz = stationHz
+            } else {
+                if band != .fm { stationHz = 100.0e6 }
+                sampleRate = isRTL ? 1_200_000 : 2_500_000
+                centerHz = stationHz - 300_000
+            }
+        }
+    }
+
+    var device: UsbDevice? {
+        guard case let .device(location) = selection else { return nil }
+        return usb.receivers.first { $0.locationID == location }
+    }
+
+    var isRTL: Bool { device?.sdr?.driver == "rtlsdr" }
+    var isLive: Bool { if case .device = selection { true } else { false } }
+
+    /// An RTL-SDR by its serial number (unless shared), else its index.
+    private func deviceURI(_ device: UsbDevice) -> String? {
+        guard let driver = device.sdr?.driver, driver == "rtlsdr" || driver == "airspy" else { return nil }
+        let same = usb.receivers.filter { $0.sdr?.driver == driver }.sorted { $0.locationID < $1.locationID }
+        if driver == "rtlsdr", let serial = device.serial, !serial.isEmpty, same.filter({ $0.serial == serial }).count == 1,
+           let encoded = serial.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
+            return "rtlsdr://?serial=\(encoded)"
+        }
+        return "\(driver)://\(same.firstIndex { $0.locationID == device.locationID } ?? 0)"
+    }
+
+    // MARK: Session
+
+    func play() {
+        guard !running, let selection else { return }
+        error = nil
+        let input: String
+        switch selection {
+        case let .file(url):
+            if Self.isInCloudOnly(url) {
+                download(url)
+                return
+            }
+            input = url.path
+        case .device:
+            guard let device, let uri = deviceURI(device) else {
+                error = "This SDR is not supported (RTL-SDR, Airspy)."
+                return
+            }
+            input = uri
+        }
+        let bridge = SessionBridge(model: self, player: player)
+        do {
+            let session = try RadioSession.start(
+                settings: SourceSettings(input: input, sampleRate: sampleRate, centerHz: centerHz, format: nil),
+                listener: bridge
+            )
+            try session.setStereo(stereo: stereo)
+            self.session = session
+            clearStation()
+            try applyDecoder()
+            try player.start()
+            if waterfallShown { try? session.startSpectrum(size: 1024, linesPerSecond: 12) }
+            if isLive, gain != .auto { try? session.setGain(gain: gain.setting) }
+            self.bridge = bridge
+            running = true
+            paused = false
+            if let position, position > 0.5, let duration, position < duration - 1 {
+                try? session.seek(seconds: position)
+            }
+            if isLive {
+                // The audio follows the device's clock through the buffer's fill.
+                liveTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        try? self.session?.reportAudioFill(fill: self.player.fill)
+                    }
+                }
+            }
+        } catch {
+            self.session = nil
+            self.error = "\(error)"
+        }
+    }
+
+    /// The decoder for the station's band: FM, DAB, or none (the band only).
+    private func applyDecoder() throws {
+        guard let session else { return }
+        switch band {
+        case .fm:
+            try session.setDabChannel(channelHz: nil)
+            try session.setFmStation(stationHz: stationHz)
+            notice = nil
+        case .dab:
+            try session.setFmStation(stationHz: nil)
+            try session.setDabChannel(channelHz: stationHz)
+            try session.setDabService(sid: dabService)
+            notice = nil
+        case .other:
+            try session.setFmStation(stationHz: nil)
+            try session.setDabChannel(channelHz: nil)
+            notice = String(format: "%.3f MHz: no decoder for this band yet; the band is shown.", stationHz / 1e6)
+        }
+        player.prime = band == .dab ? 0.6 : 0.1
+    }
+
+    /// What was decoded of the previous station.
+    private func clearStation() {
+        rds = nil
+        ensemble = nil
+        dabService = nil
+        dls = nil
+        slide = nil
+        reception = nil
+    }
+
+    /// Fetched from iCloud first, then played.
+    private func download(_ url: URL) {
+        do {
+            try FileManager.default.startDownloadingUbiquitousItem(at: url)
+        } catch {
+            self.error = "iCloud: \(error.localizedDescription)"
+            return
+        }
+        notice = "Downloading \(url.lastPathComponent) from iCloud…"
+        downloadTimer?.invalidate()
+        downloadTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, self.selection == .file(url) else {
+                    timer.invalidate()
+                    return
+                }
+                guard !Self.isInCloudOnly(url) else { return }
+                timer.invalidate()
+                self.notice = nil
+                if let info = captureInfo(path: url.path) {
+                    self.duration = recordingDuration(path: url.path, sampleRate: info.sampleRate, format: info.format)
+                }
+                self.play()
+            }
+        }
+    }
+
+    func stop() {
+        downloadTimer?.invalidate()
+        downloadTimer = nil
+        if notice?.hasPrefix("Downloading") == true { notice = nil }
+        liveTimer?.invalidate()
+        liveTimer = nil
+        stopAudioRecording()
+        let session = self.session
+        self.session = nil
+        running = false
+        paused = false
+        player.stop()
+        if let session { Task.detached { session.stop() } }
+    }
+
+    // MARK: Recordings: pause, seek
+
+    func togglePause() {
+        guard running, !isLive else { return }
+        paused.toggle()
+        try? session?.setPaused(paused: paused)
+    }
+
+    /// To a position (seconds); started if stopped.
+    func seek(to seconds: Double) {
+        let target = min(max(seconds, 0), duration ?? .infinity)
+        position = target
+        guard running else {
+            play()
+            return
+        }
+        player.flush()
+        rds = nil
+        dls = nil
+        try? session?.seek(seconds: target)
+    }
+
+    /// A station within the captured band (Hz); in the DAB band, the
+    /// nearest channel.
+    func setStation(_ hz: Double) {
+        if Band(centerHz: hz) == .dab {
+            setDabChannel(hz)
+            return
+        }
+        guard band == .fm || isLive else { return }
+        let wasDab = band == .dab
+        let half = Double(sampleRate) / 2 - 120_000
+        if isLive, wasDab || abs(hz - centerHz) > half || abs(hz - centerHz) < 100_000 {
+            // Retune, the station 300 kHz off the centre (DC spike).
+            let center = hz - 300_000
+            centerHz = center
+            try? session?.tune(centerHz: center)
+        }
+        guard abs(hz - centerHz) <= Double(sampleRate) / 2 else {
+            error = String(format: "%.1f MHz is outside the recording's band", hz / 1e6)
+            return
+        }
+        stationHz = hz
+        clearStation()
+        try? applyDecoder()
+    }
+
+    private func setDabChannel(_ hz: Double) {
+        guard let channel = Self.dabChannel(near: hz) else { return }
+        guard channel.frequencyHz != stationHz || band != .dab else { return }
+        if isLive {
+            // Centred on the channel (its null carrier hides the DC spike).
+            centerHz = channel.frequencyHz
+            try? session?.tune(centerHz: centerHz)
+            if isRTL, sampleRate < 2_048_000 { setSampleRate(2_048_000) }
+        } else if abs(channel.frequencyHz - centerHz) + 768_000 > Double(sampleRate) / 2 {
+            error = "Channel \(channel.name) is outside the recording's band"
+            return
+        }
+        stationHz = channel.frequencyHz
+        clearStation()
+        try? applyDecoder()
+    }
+
+    /// The next or previous station: 100 kHz in FM, a channel in DAB.
+    func step(_ direction: Int) {
+        if band == .dab, let channel = dabChannel,
+           let index = Self.dabChannels.firstIndex(where: { $0.name == channel.name }) {
+            let next = index + direction
+            if Self.dabChannels.indices.contains(next) { setStation(Self.dabChannels[next].frequencyHz) }
+        } else {
+            setStation(stationHz + Double(direction) * 100_000)
+        }
+    }
+
+    /// DAB: the service to play.
+    func selectService(_ sid: UInt32?) {
+        dabService = sid
+        dls = nil
+        slide = nil
+        player.flush()
+        try? session?.setDabService(sid: sid)
+        if let sid, let id = ensemble?.id { UserDefaults.standard.set(Int(sid), forKey: "dab.\(id)") }
+    }
+
+    func setGain(_ gain: SdrGain) {
+        self.gain = gain
+        guard let session else { return }
+        Task.detached { try? session.setGain(gain: gain.setting) }
+    }
+
+    func setSampleRate(_ rate: UInt32) {
+        guard rate != sampleRate else { return }
+        sampleRate = rate
+        guard let session else { return }
+        Task.detached { try? session.setSampleRate(sampleRate: rate) }
+    }
+
+    // MARK: Waterfall
+
+    private(set) var waterfallShown = true
+
+    func showWaterfall(_ shown: Bool) {
+        waterfallShown = shown
+        if shown { try? session?.startSpectrum(size: 1024, linesPerSecond: 12) } else { try? session?.stopSpectrum() }
+    }
+
+    // MARK: Recording
+
+    func toggleIqRecording() {
+        guard let session else { return }
+        if iqRecording != nil {
+            try? session.stopIqRecording()
+            iqRecording = nil
+        } else {
+            iqRecording = try? session.startIqRecording(directory: Self.recordingsFolder.path)
+        }
+    }
+
+    func toggleAudioRecording(_ kind: AudioRecorder.Kind) {
+        if audioRecording != nil {
+            stopAudioRecording()
+            return
+        }
+        let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .gmt, formatOptions: [.withYear, .withMonth, .withDay, .withTime])
+        // The PI code, not the station name: many stations scroll text in it.
+        let name: String
+        if band == .dab {
+            // The channel and the service (its SId).
+            name = "dab_\(stamp)_\(dabChannel?.name ?? "")" + (dabService.map { String(format: "_%04X", $0) } ?? "")
+        } else {
+            let pi = rds.flatMap { $0.pi == 0 ? nil : String(format: "_%04X", $0.pi) } ?? ""
+            name = String(format: "fm_%@_%.0f", stamp, stationHz) + pi
+        }
+        do {
+            let recorder = try AudioRecorder(kind, in: Self.recordingsFolder, name: name)
+            bridge?.recorder = recorder
+            audioRecording = recorder.url
+        } catch {
+            self.error = "\(error)"
+        }
+    }
+
+    private func stopAudioRecording() {
+        guard let url = audioRecording else { return }
+        bridge?.recorder = nil
+        audioRecording = nil
+        lastRecorded = url.path
+    }
+
+    // MARK: From the session's thread
+
+    fileprivate func received(_ rds: Rds) { self.rds = rds }
+
+    fileprivate func received(_ ensemble: DabEnsemble) {
+        self.ensemble = ensemble
+        // The service last played on this ensemble.
+        if dabService == nil, let id = ensemble.id,
+           let sid = UserDefaults.standard.object(forKey: "dab.\(id)") as? Int,
+           ensemble.services.contains(where: { $0.sid == UInt32(sid) }) {
+            selectService(UInt32(sid))
+        }
+    }
+
+    fileprivate func received(dls: String) { self.dls = dls }
+
+    fileprivate func received(_ reception: DabReception) { self.reception = reception }
+
+    fileprivate func received(_ slide: DabSlide) {
+        if let image = NSImage(data: slide.data) { self.slide = image }
+    }
+
+    fileprivate func status(_ level: Float, _ time: Double?, _ position: Double?) {
+        levelDbfs = level
+        if let time { self.time = time }
+        if let position { self.position = position }
+    }
+
+    fileprivate func recorded(_ path: String) { lastRecorded = path }
+
+    fileprivate func failed(_ message: String) { error = message }
+
+    fileprivate func ended() {
+        guard running else { return }
+        stop()
+    }
+}
+
+/// The session's listener: audio straight to the player (and a recorder),
+/// the rest to the main actor.
+final class SessionBridge: SessionListener, @unchecked Sendable {
+    private weak var model: RadioModel?
+    private let player: AudioPlayer
+    private let lock = NSLock()
+    private var _recorder: AudioRecorder?
+
+    var recorder: AudioRecorder? {
+        get { lock.withLock { _recorder } }
+        set { lock.withLock { _recorder = newValue } }
+    }
+
+    init(model: RadioModel, player: AudioPlayer) {
+        self.model = model
+        self.player = player
+    }
+
+    private func main(_ work: @escaping @MainActor (RadioModel) -> Void) {
+        DispatchQueue.main.async { [weak model] in
+            MainActor.assumeIsolated { if let model { work(model) } }
+        }
+    }
+
+    func onAudio(samples: [Float]) {
+        player.push(samples)
+        recorder?.write(samples)
+    }
+
+    func onRds(rds: Rds) { main { $0.received(rds) } }
+    func onEnsemble(ensemble: DabEnsemble) { main { $0.received(ensemble) } }
+    func onDls(text: String) { main { $0.received(dls: text) } }
+    func onReception(reception: DabReception) { main { $0.received(reception) } }
+    func onSlide(slide: DabSlide) { main { $0.received(slide) } }
+    func onStatus(levelDbfs: Float, time: Double?, position: Double?) { main { $0.status(levelDbfs, time, position) } }
+
+    func onSpectrum(centerHz: Double, sampleRate: UInt32, powerDb: [Float]) {
+        main { $0.waterfall.append(centerHz: centerHz, sampleRate: sampleRate, powerDb: powerDb) }
+    }
+
+    func onRecorded(path: String) { main { $0.recorded(path) } }
+    func onError(message: String) { main { $0.failed(message) } }
+    func onStopped() { main { $0.ended() } }
+}
