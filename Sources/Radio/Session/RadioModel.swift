@@ -149,6 +149,7 @@ final class RadioModel {
         guard source != selection else { return }
         stop()
         selection = source
+        selectedDevice = device
         switch source {
         case let .file(url):
             if let info = captureInfo(path: url.path) {
@@ -172,17 +173,90 @@ final class RadioModel {
         case .device:
             position = nil
             duration = nil
+            time = nil
             clearStation()
-            if band == .dab, let channel = dabChannel {
-                stationHz = channel.frequencyHz
-                sampleRate = isRTL ? 2_048_000 : 2_500_000
-                centerHz = stationHz
-            } else {
-                if band != .fm { stationHz = 100.0e6 }
-                sampleRate = isRTL ? 1_200_000 : 2_500_000
-                centerHz = stationHz - 300_000
+            airspy = nil
+            deviceRates = nil
+            // The station last received live, not the last recording's.
+            let saved = UserDefaults.standard.double(forKey: "live.station")
+            stationHz = Band(centerHz: saved) == .other ? 100.0e6 : saved
+            tuneForBand()
+            if device?.sdr?.driver == "airspy" { findAirspy() }
+        }
+    }
+
+    /// Live: the centre and rate for the station's band (DAB centred on the
+    /// channel at 2.048 MS/s; FM 300 kHz off the station, away from the DC).
+    private func tuneForBand() {
+        if band == .dab, let channel = dabChannel {
+            stationHz = channel.frequencyHz
+            centerHz = stationHz
+            sampleRate = isRTL ? 2_048_000 : airspyRate(atLeast: 2_048_000)
+        } else {
+            centerHz = stationHz - 300_000
+            sampleRate = isRTL ? 1_200_000 : airspyRate(atLeast: 1_000_000)
+        }
+    }
+
+    // MARK: Airspy
+
+    /// The Airspy selected, as it describes itself (its sample rates).
+    private(set) var airspy: AirspyInfo?
+
+    /// The rates the device listed when the session opened it.
+    private var deviceRates: [UInt32]?
+
+    /// The sample rates the Airspy supports, as it says (empty until then:
+    /// an R2 has 2.5 and 10 MS/s, a Mini 3 and 6).
+    var airspyRates: [UInt32] {
+        deviceRates ?? airspy?.sampleRates.sorted() ?? []
+    }
+
+    /// The lowest rate the Airspy supports from `minimum` up (3 MS/s until
+    /// it says).
+    private func airspyRate(atLeast minimum: UInt32) -> UInt32 {
+        airspyRates.first { $0 >= minimum } ?? airspyRates.last ?? 3_000_000
+    }
+
+    /// Asks the Airspy (by its serial, in the USB serial string) for its rates.
+    private func findAirspy() {
+        let usbSerial = device?.serial?.uppercased() ?? ""
+        let location = device?.locationID
+        Task.detached {
+            let devices = airspyDevices()
+            await MainActor.run {
+                guard case let .device(current) = self.selection, current == location else { return }
+                self.airspy = devices.first { usbSerial.contains(String(format: "%016llX", $0.serial)) }
+                    ?? (devices.count == 1 ? devices.first : nil)
+                if !self.running { self.tuneForBand() }
             }
         }
+    }
+
+    // MARK: Band (live)
+
+    /// Live: FM or DAB, at the station last received in that band.
+    func switchBand(to band: Band) {
+        guard isLive, band != self.band else { return }
+        let key = band == .dab ? "live.dab" : "live.fm"
+        let saved = UserDefaults.standard.double(forKey: key)
+        let hz = Band(centerHz: saved) == band ? saved : band == .dab ? 225_648_000 : 100_000_000
+        setStation(hz)
+    }
+
+    /// The SDR as it was when selected: another one plugged into the same
+    /// port has the same location.
+    @ObservationIgnored private var selectedDevice: UsbDevice?
+
+    /// SDRs plugged or unplugged: the one selected gone, or replaced by
+    /// another on its port, ends what was received from it.
+    func devicesChanged() {
+        guard case let .device(location) = selection else { return }
+        let now = usb.receivers.first { $0.locationID == location }
+        guard now?.identifiers != selectedDevice?.identifiers || now?.serial != selectedDevice?.serial else { return }
+        stop()
+        selection = nil
+        if now != nil { select(.device(location)) }
     }
 
     var device: UsbDevice? {
@@ -201,6 +275,7 @@ final class RadioModel {
            let encoded = serial.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
             return "rtlsdr://?serial=\(encoded)"
         }
+        if driver == "airspy", let airspy { return "airspy://\(airspy.index)" }
         return "\(driver)://\(same.firstIndex { $0.locationID == device.locationID } ?? 0)"
     }
 
@@ -376,6 +451,14 @@ final class RadioModel {
         stationHz = hz
         clearStation()
         try? applyDecoder()
+        rememberLive()
+    }
+
+    /// Live: the station, for the next time (and per band).
+    private func rememberLive() {
+        guard isLive else { return }
+        UserDefaults.standard.set(stationHz, forKey: "live.station")
+        if band != .other { UserDefaults.standard.set(stationHz, forKey: band == .dab ? "live.dab" : "live.fm") }
     }
 
     private func setDabChannel(_ hz: Double) {
@@ -385,7 +468,8 @@ final class RadioModel {
             // Centred on the channel (its null carrier hides the DC spike).
             centerHz = channel.frequencyHz
             try? session?.tune(centerHz: centerHz)
-            if isRTL, sampleRate < 2_048_000 { setSampleRate(2_048_000) }
+            // RTL-SDR: DAB's own rate, nothing to resample.
+            if isRTL { setSampleRate(2_048_000) }
         } else if abs(channel.frequencyHz - centerHz) + 768_000 > Double(sampleRate) / 2 {
             error = "Channel \(channel.name) is outside the recording's band"
             return
@@ -393,6 +477,7 @@ final class RadioModel {
         stationHz = channel.frequencyHz
         clearStation()
         try? applyDecoder()
+        rememberLive()
     }
 
     /// The next or previous station: 100 kHz in FM, a channel in DAB.
@@ -511,6 +596,15 @@ final class RadioModel {
 
     fileprivate func recorded(_ path: String) { lastRecorded = path }
 
+    /// The device's own rates: an unsupported one is replaced.
+    fileprivate func received(sampleRates: [UInt32]) {
+        guard isLive, !sampleRates.isEmpty else { return }
+        deviceRates = sampleRates
+        if !sampleRates.contains(sampleRate) {
+            setSampleRate(airspyRate(atLeast: band == .dab ? 2_048_000 : 1_000_000))
+        }
+    }
+
     fileprivate func failed(_ message: String) { error = message }
 
     fileprivate func ended() {
@@ -560,6 +654,7 @@ final class SessionBridge: SessionListener, @unchecked Sendable {
     }
 
     func onRecorded(path: String) { main { $0.recorded(path) } }
+    func onSampleRates(sampleRates: [UInt32]) { main { $0.received(sampleRates: sampleRates) } }
     func onError(message: String) { main { $0.failed(message) } }
     func onStopped() { main { $0.ended() } }
 }

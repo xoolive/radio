@@ -19,6 +19,7 @@ struct ContentView: View {
                 )
             }
         }
+        .onChange(of: model.usb.receivers) { model.devicesChanged() }
         .dropDestination(for: URL.self) { urls, _ in
             model.open(urls)
             return true
@@ -159,6 +160,15 @@ struct StationView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 6) {
+                if model.isLive {
+                    Picker("Band", selection: Binding(get: { model.band }, set: { model.switchBand(to: $0) })) {
+                        Text("FM").tag(RadioModel.Band.fm)
+                        Text("DAB").tag(RadioModel.Band.dab)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                }
                 if model.band == .fm {
                     Toggle("Stereo", isOn: $model.stereo).toggleStyle(.switch).controlSize(.small)
                 }
@@ -301,7 +311,7 @@ struct SdrControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(model.device?.sdr?.name ?? "SDR").font(.headline)
+            Text(model.airspy.map { $0.board.capitalized } ?? model.device?.sdr?.name ?? "SDR").font(.headline)
             Toggle("Automatic gain", isOn: Binding(
                 get: { model.gain == .auto },
                 set: { auto in
@@ -323,7 +333,12 @@ struct SdrControls: View {
                     stage("VGA", \.vga, 0...15)
                 }
             }
-            if model.isRTL {
+            if model.isRTL, model.band == .dab {
+                HStack {
+                    Text("Rate").font(.caption).frame(width: 50, alignment: .leading)
+                    Text("2.048 MS/s").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            } else if model.isRTL {
                 HStack {
                     Text("Rate").font(.caption).frame(width: 50, alignment: .leading)
                     Slider(value: $rate, in: 0.9...3.2, step: 0.1) { editing in
@@ -333,18 +348,25 @@ struct SdrControls: View {
                         .foregroundStyle(rate > 2.4 ? Color.orange : Color.primary)
                         .frame(width: 56, alignment: .trailing)
                 }
+            } else if model.airspyRates.isEmpty {
+                HStack {
+                    Text("Rate").font(.caption).frame(width: 50, alignment: .leading)
+                    Text("\(megasamples(model.sampleRate)) MS/s (the Airspy lists its rates once playing)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
             } else {
                 Picker("Rate", selection: Binding(get: { model.sampleRate }, set: { model.setSampleRate($0) })) {
-                    ForEach([2_500_000, 3_000_000, 6_000_000, 10_000_000] as [UInt32], id: \.self) {
+                    ForEach(model.airspyRates, id: \.self) {
                         Text("\(megasamples($0)) MS/s").tag($0)
                     }
                 }
-                .help("Airspy R2: 2.5 and 10 MS/s; Mini: 3 and 6")
+                .help("The rates this Airspy supports")
             }
         }
         .padding(14)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
         .onAppear { rate = Double(model.sampleRate) / 1e6 }
+        .onChange(of: model.sampleRate) { rate = Double(model.sampleRate) / 1e6 }
     }
 
     private var tunerGain: Double {
