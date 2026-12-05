@@ -169,6 +169,8 @@ struct StationView: View {
                     .labelsHidden()
                     .fixedSize()
                 }
+                if model.band == .fm { StationsMenu(model: model) }
+                if model.band == .dab, model.isLive { EnsemblesMenu(model: model) }
                 if model.band == .fm {
                     Toggle("Stereo", isOn: $model.stereo).toggleStyle(.switch).controlSize(.small)
                 }
@@ -528,4 +530,81 @@ func megasamples(_ rate: UInt32) -> String {
     while text.hasSuffix("0") { text.removeLast() }
     if text.hasSuffix(".") { text.removeLast() }
     return text
+}
+
+/// FM: the stations a scan found (RDS name when heard), and the scan.
+struct StationsMenu: View {
+    @Bindable var model: RadioModel
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Menu {
+                if model.scanning {
+                    Button("Stop the scan") { model.cancelScan() }
+                } else {
+                    Button(model.isLive ? "Scan the band" : "Scan the recording") { model.scan() }
+                }
+                Picker("Band", selection: $model.fmRegion) {
+                    ForEach(RadioModel.FmRegion.allCases) { Text($0.title).tag($0) }
+                }
+                .disabled(!model.isLive)
+                if !model.stations.isEmpty {
+                    Divider()
+                    ForEach(model.stations, id: \.frequencyHz) { station in
+                        Button(title(station)) { model.setStation(station.frequencyHz) }
+                    }
+                }
+            } label: {
+                Label(model.stations.isEmpty ? "Stations" : "\(model.stations.count) stations", systemImage: "list.bullet")
+            }
+            .fixedSize()
+            .help("Stations found by a scan")
+            if model.scanning {
+                ProgressView(value: model.scanProgress).frame(width: 60)
+            }
+        }
+    }
+
+    private func title(_ station: ScanStation) -> String {
+        let frequency = String(format: "%.1f", station.frequencyHz / 1e6)
+        guard let name = station.name, !name.isEmpty else { return frequency }
+        return "\(frequency)  \(name)"
+    }
+}
+
+/// DAB (devices): the ensembles found by a scan, and their services.
+struct EnsemblesMenu: View {
+    @Bindable var model: RadioModel
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Menu {
+                if model.scanning {
+                    Button("Stop the scan") { model.cancelScan() }
+                } else {
+                    Button("Scan the channels") { model.scanDab() }
+                }
+                ForEach(model.ensembles, id: \.channel) { ensemble in
+                    Divider()
+                    Section("\(ensemble.channel)  \(ensemble.label ?? "—")") {
+                        ForEach(ensemble.services, id: \.sid) { service in
+                            Button(service.label) { model.play(service, of: ensemble) }
+                        }
+                    }
+                }
+            } label: {
+                Label(label, systemImage: "list.bullet")
+            }
+            .fixedSize()
+            .help("Ensembles found by a scan")
+            if model.scanning {
+                ProgressView(value: model.scanProgress).frame(width: 60)
+            }
+        }
+    }
+
+    private var label: String {
+        let services = model.ensembles.reduce(0) { $0 + $1.services.count }
+        return services == 0 ? "Services" : "\(services) services"
+    }
 }

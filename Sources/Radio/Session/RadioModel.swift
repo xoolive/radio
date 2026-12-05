@@ -150,6 +150,7 @@ final class RadioModel {
         stop()
         selection = source
         selectedDevice = device
+        defer { loadStations() }
         switch source {
         case let .file(url):
             if let info = captureInfo(path: url.path) {
@@ -402,8 +403,164 @@ final class RadioModel {
         self.session = nil
         running = false
         paused = false
+        scanning = false
         player.stop()
         if let session { Task.detached { session.stop() } }
+    }
+
+    // MARK: FM scan
+
+    /// The FM band to scan: as chosen, or the country's, from the time zone
+    /// (macOS sets it where the Mac is).
+    enum FmRegion: String, CaseIterable, Identifiable {
+        case auto, world, americas, japan
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .auto: "Automatic (\(RadioModel.timeZoneRegion ?? "?"))"
+            case .world: "87.5–108 MHz"
+            case .americas: "87.9–107.9 MHz, 200 kHz"
+            case .japan: "76–95 MHz (Japan)"
+            }
+        }
+    }
+
+    var fmRegion: FmRegion = FmRegion(rawValue: UserDefaults.standard.string(forKey: "fm.region") ?? "") ?? .auto {
+        didSet { UserDefaults.standard.set(fmRegion.rawValue, forKey: "fm.region") }
+    }
+
+    /// The country of the time zone (zone.tab: country, coordinates, zone).
+    nonisolated static let timeZoneRegion: String? = {
+        let zone = TimeZone.current.identifier
+        guard let table = try? String(contentsOfFile: "/usr/share/zoneinfo/zone.tab", encoding: .utf8) else {
+            return Locale.current.region?.identifier
+        }
+        for line in table.split(separator: "\n") where !line.hasPrefix("#") {
+            let fields = line.split(separator: "\t")
+            if fields.count >= 3, fields[2] == zone { return String(fields[0]) }
+        }
+        return Locale.current.region?.identifier
+    }()
+
+    var fmBand: FmScanBand {
+        switch fmRegion {
+        case .auto: fmBandForRegion(region: Self.timeZoneRegion ?? "")
+        case .world: fmBandForRegion(region: "FR")
+        case .americas: fmBandForRegion(region: "US")
+        case .japan: fmBandForRegion(region: "JP")
+        }
+    }
+
+    private(set) var scanning = false
+    fileprivate(set) var scanProgress: Double = 0
+    /// The stations found, by frequency: a device's (remembered), or the
+    /// recording's.
+    private(set) var stations: [ScanStation] = []
+
+    private var stationsKey: String? {
+        switch selection {
+        case let .file(url): "fm.stations.file." + url.path
+        case .device: "fm.stations.live." + fmRegion.rawValue + "." + (Self.timeZoneRegion ?? "")
+        case nil: nil
+        }
+    }
+
+    /// The DAB ensembles found by a device's scan (and those tuned to since).
+    private(set) var ensembles: [ScanEnsemble] = []
+
+    private var ensemblesKey: String? {
+        guard case .device = selection else { return nil }
+        return "dab.ensembles.live." + (Self.timeZoneRegion ?? "")
+    }
+
+    private func loadStations() {
+        stations = []
+        ensembles = []
+        if let key = ensemblesKey, let data = UserDefaults.standard.data(forKey: key),
+           let saved = try? JSONDecoder().decode([SavedEnsemble].self, from: data) {
+            ensembles = saved.map(\.ensemble)
+        }
+        guard let key = stationsKey, let data = UserDefaults.standard.data(forKey: key),
+              let saved = try? JSONDecoder().decode([SavedStation].self, from: data) else { return }
+        stations = saved.map(\.station)
+    }
+
+    private func saveEnsembles() {
+        guard let key = ensemblesKey,
+              let data = try? JSONEncoder().encode(ensembles.map(SavedEnsemble.init)) else { return }
+        UserDefaults.standard.set(data, forKey: key)
+    }
+
+    private func saveStations() {
+        guard let key = stationsKey,
+              let data = try? JSONEncoder().encode(stations.map(SavedStation.init)) else { return }
+        UserDefaults.standard.set(data, forKey: key)
+    }
+
+    /// Looks for the band's stations (a device's whole band, a recording's
+    /// own), started if stopped.
+    func scan() {
+        if !running { play() }
+        guard let session, band == .fm || isLive, !scanning else { return }
+        scanning = true
+        scanProgress = 0
+        stations = []
+        let band = fmBand
+        // An RTL-SDR at 2.4 MS/s: fewer windows to cover the band.
+        let faster: UInt32? = isRTL && sampleRate < 2_000_000 ? 2_400_000 : nil
+        if let faster { sampleRate = faster }
+        Task.detached {
+            if let faster { try? session.setSampleRate(sampleRate: faster) }
+            try? session.scanFm(band: band)
+        }
+    }
+
+    /// Looks for the DAB ensembles (devices): what was found before is
+    /// forgotten.
+    func scanDab() {
+        if !running { play() }
+        guard let session, band == .dab, isLive, !scanning else { return }
+        scanning = true
+        scanProgress = 0
+        ensembles = []
+        Task.detached { try? session.scanDab() }
+    }
+
+    /// A service of a remembered ensemble: its channel, then the service.
+    func play(_ service: DabService, of ensemble: ScanEnsemble) {
+        if !running { play() }
+        setStation(ensemble.frequencyHz)
+        selectService(service.sid)
+    }
+
+    fileprivate func scanned(_ ensemble: ScanEnsemble) {
+        ensembles.removeAll { $0.channel == ensemble.channel }
+        ensembles.append(ensemble)
+        ensembles.sort { $0.frequencyHz < $1.frequencyHz }
+    }
+
+    fileprivate func scanEnded(_ found: [ScanEnsemble]) {
+        scanning = false
+        scanProgress = 1
+        ensembles = found
+        saveEnsembles()
+    }
+
+    func cancelScan() {
+        try? session?.scanFm(band: nil)
+    }
+
+    fileprivate func scanned(_ station: ScanStation) {
+        stations.removeAll { abs($0.frequencyHz - station.frequencyHz) < 50_000 }
+        stations.append(station)
+        stations.sort { $0.frequencyHz < $1.frequencyHz }
+    }
+
+    fileprivate func scanEnded(_ found: [ScanStation]) {
+        scanning = false
+        scanProgress = 1
+        stations = found
+        saveStations()
     }
 
     // MARK: Recordings: pause, seek
@@ -568,16 +725,61 @@ final class RadioModel {
 
     // MARK: From the session's thread
 
-    fileprivate func received(_ rds: Rds) { self.rds = rds }
+    fileprivate func received(_ rds: Rds) {
+        self.rds = rds
+        nameListedStation(rds)
+    }
+
+    /// The station listened to is in the list without its name (or with a
+    /// garbled one, or another PI): what RDS now says goes in, remembered.
+    private func nameListedStation(_ rds: Rds) {
+        guard band == .fm, !scanning,
+              let name = rds.station?.trimmingCharacters(in: .whitespaces), !name.isEmpty,
+              !name.contains("\u{FFFD}"),
+              isLive || selection != nil else { return }
+        guard let index = stations.firstIndex(where: { abs($0.frequencyHz - stationHz) < 50_000 }) else {
+            // Not found by the scan: heard by chance, added.
+            stations.append(ScanStation(frequencyHz: stationHz, snrDb: 0, name: name,
+                                        pi: rds.pi == 0 ? nil : rds.pi,
+                                        programType: rds.programType == "None" ? nil : rds.programType))
+            stations.sort { $0.frequencyHz < $1.frequencyHz }
+            saveStations()
+            return
+        }
+        var station = stations[index]
+        let pi = rds.pi == 0 ? nil : rds.pi
+        let stale = station.name == nil || station.name!.contains("\u{FFFD}") || (pi != nil && station.pi != pi)
+        guard stale else { return }
+        station.name = name
+        station.pi = pi ?? station.pi
+        station.programType = rds.programType == "None" ? station.programType : rds.programType
+        stations[index] = station
+        saveStations()
+    }
 
     fileprivate func received(_ ensemble: DabEnsemble) {
         self.ensemble = ensemble
+        rememberEnsemble(ensemble)
         // The service last played on this ensemble.
         if dabService == nil, let id = ensemble.id,
            let sid = UserDefaults.standard.object(forKey: "dab.\(id)") as? Int,
            ensemble.services.contains(where: { $0.sid == UInt32(sid) }) {
             selectService(UInt32(sid))
         }
+    }
+
+    /// The ensemble tuned to, complete, goes into the list (a device's):
+    /// new, or changed since the scan.
+    private func rememberEnsemble(_ ensemble: DabEnsemble) {
+        guard isLive, !scanning, let channel = dabChannel, let label = ensemble.label,
+              !ensemble.services.isEmpty,
+              ensemble.services.allSatisfy({ !$0.label.trimmingCharacters(in: .whitespaces).isEmpty }) else { return }
+        let entry = ScanEnsemble(channel: channel.name, frequencyHz: channel.frequencyHz, id: ensemble.id,
+                                 label: label.trimmingCharacters(in: .whitespaces),
+                                 services: ensemble.services.sorted { $0.label < $1.label })
+        guard ensembles.first(where: { $0.channel == channel.name }) != entry else { return }
+        scanned(entry)
+        saveEnsembles()
     }
 
     fileprivate func received(dls: String) { self.dls = dls }
@@ -654,7 +856,68 @@ final class SessionBridge: SessionListener, @unchecked Sendable {
     }
 
     func onRecorded(path: String) { main { $0.recorded(path) } }
+    func onScanProgress(fraction: Float) { main { $0.scanProgress = Double(fraction) } }
+    func onScanStation(station: ScanStation) { main { $0.scanned(station) } }
+    func onScanDone(stations: [ScanStation]) { main { $0.scanEnded(stations) } }
+    func onScanEnsemble(ensemble: ScanEnsemble) { main { $0.scanned(ensemble) } }
+    func onScanDabDone(ensembles: [ScanEnsemble]) { main { $0.scanEnded(ensembles) } }
     func onSampleRates(sampleRates: [UInt32]) { main { $0.received(sampleRates: sampleRates) } }
     func onError(message: String) { main { $0.failed(message) } }
     func onStopped() { main { $0.ended() } }
+}
+
+/// A scan's station, as remembered.
+private struct SavedStation: Codable {
+    var frequencyHz: Double
+    var snrDb: Float
+    var name: String?
+    var pi: UInt16?
+    var programType: String?
+
+    init(_ s: ScanStation) {
+        frequencyHz = s.frequencyHz
+        snrDb = s.snrDb
+        name = s.name
+        pi = s.pi
+        programType = s.programType
+    }
+
+    var station: ScanStation {
+        ScanStation(frequencyHz: frequencyHz, snrDb: snrDb, name: name, pi: pi, programType: programType)
+    }
+}
+
+/// A DAB scan's ensemble, as remembered.
+private struct SavedEnsemble: Codable {
+    struct Service: Codable {
+        var sid: UInt32
+        var label: String
+        var bitrate: UInt16?
+        var coding: String?
+        var protection: String?
+    }
+
+    var channel: String
+    var frequencyHz: Double
+    var id: UInt16?
+    var label: String?
+    var services: [Service]
+
+    init(_ e: ScanEnsemble) {
+        channel = e.channel
+        frequencyHz = e.frequencyHz
+        id = e.id
+        label = e.label
+        services = e.services.map {
+            Service(sid: $0.sid, label: $0.label, bitrate: $0.bitrate, coding: $0.coding, protection: $0.protection)
+        }
+    }
+
+    var ensemble: ScanEnsemble {
+        ScanEnsemble(channel: channel, frequencyHz: frequencyHz, id: id, label: label,
+                     services: services.map {
+                         DabService(sid: $0.sid, label: $0.label, bitrate: $0.bitrate,
+                                    coding: $0.coding, protection: $0.protection)
+                     })
+    }
 }
