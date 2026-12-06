@@ -4,6 +4,8 @@ A macOS receiver for broadcast radio, on desperado's decoders (Rust, linked
 in through UniFFI): the counterpart of the `fmradio` and `dabradio` text
 interfaces.
 
+![Radio playing TSF JAZZ over DAB+, with its slideshow and the song recognised by Shazam](docs/screenshot.png)
+
 - Opens I/Q recordings (GQRX, RTL-SDR, Airspy and `iq_` names; `.zst`
   read as is), or an SDR plugged in (RTL-SDR by its serial number,
   Airspy).
@@ -11,6 +13,14 @@ interfaces.
   level.
 - DAB and DAB+: the ensemble's services to choose from, the one playing
   with its text (DLS) and slideshow; reception quality (FIC, audio).
+- Scans: the FM band (stations found on the spectrum, named by RDS) and the
+  DAB channels (ensembles and their services), remembered; a station heard
+  by chance is added. FM stations are named after their DAB service when
+  both share an identifier (PI and SId): RADIO CLASSIQUE rather than the
+  song titles its RDS carries.
+- Shazam: the song playing, from the last 12 seconds heard.
+- An SDR that fails (claimed by another program, unplugged) is opened
+  again, after 1 s, 2 s, 4 s… up to 30 s.
 - The band as a waterfall (a click picks a station or a DAB channel).
 - Recordings: pause, back and forward, a position slider.
 - Records the I/Q as received (GQRX-named, readable again), the audio as

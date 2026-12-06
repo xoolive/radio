@@ -52,6 +52,18 @@ final class RadioModel {
     private(set) var centerHz = 0.0
     private(set) var stationHz = 0.0
     private(set) var rds: Rds?
+    /// DAB services' labels by SId, from the scans (devices): an FM
+    /// station's PI is its DAB service's SId.
+    private(set) var dabLabels: [UInt32: String] = [:]
+    /// The names this station's RDS gave, and how often: a name that
+    /// changes carries titles, the one most heard is the station's.
+    @ObservationIgnored private var namesHeard: [String: Int] = [:]
+    /// What ended the session, if an error; the device's next attempt.
+    @ObservationIgnored private var sessionFailure: String?
+    @ObservationIgnored private var restartTask: Task<Void, Never>?
+    /// Waiting to open the device again.
+    private(set) var retrying = false
+    @ObservationIgnored private var restartDelay = 1.0
     /// The song playing, as Shazam recognises it.
     private(set) var shazam: ShazamState = .idle
     @ObservationIgnored private var shazamTask: Task<Void, Never>?
@@ -159,6 +171,7 @@ final class RadioModel {
         stop()
         selection = source
         selectedDevice = device
+        fmRegion = FmRegion(rawValue: UserDefaults.standard.string(forKey: regionKey) ?? "") ?? .auto
         defer { loadStations() }
         switch source {
         case let .file(url):
@@ -293,6 +306,10 @@ final class RadioModel {
 
     func play() {
         guard !running, let selection else { return }
+        restartTask?.cancel()
+        restartTask = nil
+        retrying = false
+        sessionFailure = nil
         error = nil
         let input: String
         switch selection {
@@ -337,9 +354,11 @@ final class RadioModel {
                     }
                 }
             }
+            if isLive { resetRetriesLater() }
         } catch {
             self.session = nil
             self.error = "\(error)"
+            if isLive { retryLater("\(error)") }
         }
     }
 
@@ -391,6 +410,7 @@ final class RadioModel {
     private func clearStation() {
         shazamTask?.cancel()
         shazam = .idle
+        namesHeard = [:]
         rds = nil
         ensemble = nil
         dabService = nil
@@ -427,6 +447,10 @@ final class RadioModel {
     }
 
     func stop() {
+        restartTask?.cancel()
+        restartTask = nil
+        if retrying { error = nil }
+        retrying = false
         downloadTimer?.invalidate()
         downloadTimer = nil
         if notice?.hasPrefix("Downloading") == true { notice = nil }
@@ -459,8 +483,19 @@ final class RadioModel {
         }
     }
 
+    /// Devices: one, where the Mac is. Recordings: each its own (one made
+    /// elsewhere has another band and grid).
     var fmRegion: FmRegion = FmRegion(rawValue: UserDefaults.standard.string(forKey: "fm.region") ?? "") ?? .auto {
-        didSet { UserDefaults.standard.set(fmRegion.rawValue, forKey: "fm.region") }
+        didSet {
+            guard fmRegion != oldValue else { return }
+            UserDefaults.standard.set(fmRegion.rawValue, forKey: regionKey)
+            if case .device = selection { loadStations() }
+        }
+    }
+
+    private var regionKey: String {
+        if case let .file(url) = selection { return "fm.region.file." + url.path }
+        return "fm.region"
     }
 
     /// The country of the time zone (zone.tab: country, coordinates, zone).
@@ -507,7 +542,39 @@ final class RadioModel {
         return "dab.ensembles.live." + (Self.timeZoneRegion ?? "")
     }
 
+    /// A listed station's name: its DAB service's label (16 characters,
+    /// never a title), else the name its RDS gave.
+    func name(of station: ScanStation) -> String? {
+        if let pi = station.pi, let label = dabLabels[UInt32(pi)] { return label }
+        return station.name
+    }
+
+    /// The listed FM station of a DAB service (its PI is the SId).
+    func fmStation(of service: DabService) -> ScanStation? {
+        stations.first { $0.pi.map(UInt32.init) == service.sid }
+    }
+
+    /// Whether a listed station is also on DAB (a scanned ensemble).
+    func isOnDab(_ station: ScanStation) -> Bool {
+        station.pi.map { dabLabels[UInt32($0)] != nil } ?? false
+    }
+
+    /// The labels of the DAB services scanned (devices, in this country):
+    /// for recordings too.
+    private func loadDabLabels() {
+        var labels: [UInt32: String] = [:]
+        if let data = UserDefaults.standard.data(forKey: "dab.ensembles.live." + (Self.timeZoneRegion ?? "")),
+           let saved = try? JSONDecoder().decode([SavedEnsemble].self, from: data) {
+            for service in saved.flatMap(\.ensemble.services) {
+                let label = service.label.trimmingCharacters(in: .whitespaces)
+                if !label.isEmpty { labels[service.sid] = label }
+            }
+        }
+        dabLabels = labels
+    }
+
     private func loadStations() {
+        loadDabLabels()
         stations = []
         ensembles = []
         if let key = ensemblesKey, let data = UserDefaults.standard.data(forKey: key),
@@ -516,13 +583,29 @@ final class RadioModel {
         }
         guard let key = stationsKey, let data = UserDefaults.standard.data(forKey: key),
               let saved = try? JSONDecoder().decode([SavedStation].self, from: data) else { return }
-        stations = saved.map(\.station)
+        // Without the same station twice (a click 50 kHz off was once
+        // taken for another): the scan's entry kept.
+        var stations: [ScanStation] = []
+        for station in saved.map(\.station).sorted(by: { $0.snrDb > $1.snrDb }) where Self.listed(station.frequencyHz, in: stations) == nil {
+            stations.append(station)
+        }
+        self.stations = stations.sorted { $0.frequencyHz < $1.frequencyHz }
+        if stations.count != saved.count { saveStations() }
+    }
+
+    /// The listed station nearest a frequency, within 75 kHz (the
+    /// waterfall's clicks land on a 50 kHz grid, stations on 100 kHz).
+    private static func listed(_ hz: Double, in stations: [ScanStation]) -> Int? {
+        stations.indices
+            .filter { abs(stations[$0].frequencyHz - hz) < 75_000 }
+            .min { abs(stations[$0].frequencyHz - hz) < abs(stations[$1].frequencyHz - hz) }
     }
 
     private func saveEnsembles() {
         guard let key = ensemblesKey,
               let data = try? JSONEncoder().encode(ensembles.map(SavedEnsemble.init)) else { return }
         UserDefaults.standard.set(data, forKey: key)
+        loadDabLabels()
     }
 
     private func saveStations() {
@@ -585,7 +668,7 @@ final class RadioModel {
     }
 
     fileprivate func scanned(_ station: ScanStation) {
-        stations.removeAll { abs($0.frequencyHz - station.frequencyHz) < 50_000 }
+        stations.removeAll { abs($0.frequencyHz - station.frequencyHz) < 75_000 }
         stations.append(station)
         stations.sort { $0.frequencyHz < $1.frequencyHz }
     }
@@ -769,11 +852,15 @@ final class RadioModel {
     /// The station listened to is in the list without its name (or with a
     /// garbled one, or another PI): what RDS now says goes in, remembered.
     private func nameListedStation(_ rds: Rds) {
-        guard band == .fm, !scanning,
-              let name = rds.station?.trimmingCharacters(in: .whitespaces), !name.isEmpty,
-              !name.contains("\u{FFFD}"),
-              isLive || selection != nil else { return }
-        guard let index = stations.firstIndex(where: { abs($0.frequencyHz - stationHz) < 50_000 }) else {
+        guard band == .fm, !scanning, isLive || selection != nil else { return }
+        let ps = rds.station?.trimmingCharacters(in: .whitespaces)
+        let name = ps.flatMap { $0.isEmpty || $0.contains("\u{FFFD}") ? nil : $0 }
+        let pi = rds.pi == 0 ? nil : rds.pi
+        // Without a name yet, a PI that DAB names is enough.
+        let namedByDab = pi.map { dabLabels[UInt32($0)] != nil } ?? false
+        guard name != nil || namedByDab else { return }
+        if let name { namesHeard[name, default: 0] += 1 }
+        guard let index = Self.listed(stationHz, in: stations) else {
             // Not found by the scan: heard by chance, added.
             stations.append(ScanStation(frequencyHz: stationHz, snrDb: 0, name: name,
                                         pi: rds.pi == 0 ? nil : rds.pi,
@@ -783,12 +870,30 @@ final class RadioModel {
             return
         }
         var station = stations[index]
-        let pi = rds.pi == 0 ? nil : rds.pi
         // Another PI renames it only if both are known.
-        let stale = station.name == nil || station.name!.contains("\u{FFFD}")
-            || (pi != nil && station.pi != nil && station.pi != pi)
-        guard stale else { return }
-        station.name = name
+        let otherPi = pi != nil && station.pi != nil && station.pi != pi
+        guard let name else {
+            // Only its PI (DAB names it): a new one, or one the scan missed.
+            guard otherPi || station.pi == nil else { return }
+            if otherPi { station.name = nil }
+            station.pi = pi
+            stations[index] = station
+            saveStations()
+            return
+        }
+        let stale = station.name == nil || station.name!.contains("\u{FFFD}") || otherPi
+        // A name that changes (titles): the one most heard, once heard a while.
+        let heard = namesHeard.values.reduce(0, +)
+        let usual = namesHeard.count > 1 && heard >= 30 ? namesHeard.max { $0.value < $1.value }?.key : nil
+        if stale {
+            station.name = name
+        } else if let usual, usual != station.name {
+            station.name = usual
+        } else if station.pi == nil, pi != nil {
+            // Its PI, unknown to the scan.
+        } else {
+            return
+        }
         station.pi = pi ?? station.pi
         station.programType = rds.programType == "None" ? station.programType : rds.programType
         stations[index] = station
@@ -845,11 +950,45 @@ final class RadioModel {
         }
     }
 
-    fileprivate func failed(_ message: String) { error = message }
+    fileprivate func failed(_ message: String) {
+        error = message
+        sessionFailure = message
+    }
 
     fileprivate func ended() {
         guard running else { return }
+        let failure = sessionFailure
         stop()
+        if let failure { retryLater(failure) }
+    }
+
+    // MARK: Devices that fail
+
+    /// A device that failed (claimed by another program, unplugged, an
+    /// interrupted transfer): opened again after 1 s, 2 s, 4 s… up to 30 s,
+    /// as jet1090 does, until it works or is stopped.
+    private func retryLater(_ message: String) {
+        guard case .device = selection else { return }
+        let delay = restartDelay
+        restartDelay = min(restartDelay * 2, 30)
+        error = "\(message): trying again in \(Int(delay)) s"
+        restartTask?.cancel()
+        retrying = true
+        restartTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled, !self.running, case .device = self.selection else { return }
+            self.play()
+        }
+    }
+
+    /// Working a while: the next failure retried after 1 s again.
+    private func resetRetriesLater() {
+        restartTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, !Task.isCancelled, self.running else { return }
+            self.restartDelay = 1
+            self.restartTask = nil
+        }
     }
 }
 

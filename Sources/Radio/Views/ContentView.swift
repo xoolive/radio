@@ -98,8 +98,8 @@ struct StationView: View {
                 }
                 .opacity(model.running ? 1 : 0.4)
                 if model.band == .dab { DabPanel(model: model) }
-                if model.band != .other { ShazamRow(model: model) }
                 recordingBar
+                if model.band != .other, model.shazam != .idle { ShazamResult(model: model) }
                 if model.isLive { SdrControls(model: model) }
                 if let notice = model.notice {
                     Label(notice, systemImage: "info.circle").foregroundStyle(.secondary).font(.callout)
@@ -133,11 +133,30 @@ struct StationView: View {
     private func snap(_ hz: Double) -> Double { (hz / 50_000).rounded() * 50_000 }
 
     private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                if model.isLive {
+                    Picker("Band", selection: Binding(get: { model.band }, set: { model.switchBand(to: $0) })) {
+                        Text("FM").tag(RadioModel.Band.fm)
+                        Text("DAB").tag(RadioModel.Band.dab)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                if model.band == .fm { StationsMenu(model: model) }
+                if model.band == .dab, model.isLive { EnsemblesMenu(model: model) }
+            }
+            tuning
+        }
+    }
+
+    private var tuning: some View {
         HStack(alignment: .center, spacing: 16) {
             Button {
-                model.running ? model.stop() : model.play()
+                model.running || model.retrying ? model.stop() : model.play()
             } label: {
-                Image(systemName: model.running ? "stop.circle.fill" : "play.circle.fill").font(.system(size: 40))
+                Image(systemName: model.running || model.retrying ? "stop.circle.fill" : "play.circle.fill").font(.system(size: 40))
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.space, modifiers: [])
@@ -161,17 +180,6 @@ struct StationView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 6) {
-                if model.isLive {
-                    Picker("Band", selection: Binding(get: { model.band }, set: { model.switchBand(to: $0) })) {
-                        Text("FM").tag(RadioModel.Band.fm)
-                        Text("DAB").tag(RadioModel.Band.dab)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
-                }
-                if model.band == .fm { StationsMenu(model: model) }
-                if model.band == .dab, model.isLive { EnsemblesMenu(model: model) }
                 if model.band == .fm {
                     Toggle("Stereo", isOn: $model.stereo).toggleStyle(.switch).controlSize(.small)
                 }
@@ -239,6 +247,13 @@ struct StationView: View {
                 .font(.caption)
                 .help("Show in Finder")
             }
+            if model.band != .other {
+                Button { model.identify() } label: {
+                    Label("Shazam", systemImage: "shazam.logo")
+                }
+                .disabled(model.shazam == .listening)
+                .help("Recognise the song playing (the last 12 seconds)")
+            }
         }
         .disabled(!model.running)
     }
@@ -253,16 +268,12 @@ struct StationView: View {
 }
 
 /// The song playing, on request: Shazam on the last seconds heard.
-struct ShazamRow: View {
+struct ShazamResult: View {
     @Bindable var model: RadioModel
 
     var body: some View {
         HStack(spacing: 12) {
-            Button { model.identify() } label: {
-                Label("Shazam", systemImage: "shazam.logo")
-            }
-            .disabled(!model.running || model.shazam == .listening)
-            .help("Recognise the song playing (the last 12 seconds)")
+            Spacer()
             switch model.shazam {
             case .idle:
                 EmptyView()
@@ -291,7 +302,6 @@ struct ShazamRow: View {
                         .help("Open in Shazam")
                 }
             }
-            Spacer()
         }
         .font(.callout)
     }
@@ -581,68 +591,112 @@ func megasamples(_ rate: UInt32) -> String {
 /// FM: the stations a scan found (RDS name when heard), and the scan.
 struct StationsMenu: View {
     @Bindable var model: RadioModel
+    @State private var shown = false
 
     var body: some View {
         HStack(spacing: 6) {
-            Menu {
-                if model.scanning {
-                    Button("Stop the scan") { model.cancelScan() }
-                } else {
-                    Button(model.isLive ? "Scan the band" : "Scan the recording") { model.scan() }
-                }
-                Picker("Band", selection: $model.fmRegion) {
-                    ForEach(RadioModel.FmRegion.allCases) { Text($0.title).tag($0) }
-                }
-                .disabled(!model.isLive)
-                if !model.stations.isEmpty {
-                    Divider()
-                    ForEach(model.stations, id: \.frequencyHz) { station in
-                        Button(title(station)) { model.setStation(station.frequencyHz) }
-                    }
-                }
-            } label: {
+            Button { shown.toggle() } label: {
                 Label(model.stations.isEmpty ? "Stations" : "\(model.stations.count) stations", systemImage: "list.bullet")
             }
-            .fixedSize()
             .help("Stations found by a scan")
+            .popover(isPresented: $shown, arrowEdge: .bottom) {
+                StationList(model: model) { shown = false }
+            }
             if model.scanning {
                 ProgressView(value: model.scanProgress).frame(width: 60)
             }
         }
     }
+}
 
-    private func title(_ station: ScanStation) -> String {
-        let frequency = String(format: "%.1f", station.frequencyHz / 1e6)
-        guard let name = station.name, !name.isEmpty else { return frequency }
-        return "\(frequency)  \(name)"
+/// The FM stations listed: frequency, name, PI (and whether on DAB).
+struct StationList: View {
+    @Bindable var model: RadioModel
+    let close: () -> Void
+    @State private var hovered: Double?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                if model.scanning {
+                    Button("Stop the scan") { model.cancelScan() }
+                } else {
+                    Button(model.isLive ? "Scan the band" : "Scan the recording") { model.scan() }
+                }
+                Spacer()
+                Picker("Band", selection: $model.fmRegion) {
+                    ForEach(RadioModel.FmRegion.allCases) { Text($0.title).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .help(model.isLive ? "The FM band and its channel grid" : "The band and grid where this recording was made")
+            }
+            if model.stations.isEmpty {
+                Text("No stations yet: scan.").foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(model.stations, id: \.frequencyHz) { row($0) }
+                    }
+                }
+                .frame(maxHeight: 460)
+            }
+        }
+        .padding(12)
+        .frame(width: 330)
+    }
+
+    private func row(_ station: ScanStation) -> some View {
+        let current = abs(station.frequencyHz - model.stationHz) < 75_000 && model.band == .fm
+        return Button {
+            model.setStation(station.frequencyHz)
+            close()
+        } label: {
+            HStack(spacing: 10) {
+                Text(String(format: "%.1f", station.frequencyHz / 1e6))
+                    .monospacedDigit()
+                    .frame(width: 48, alignment: .trailing)
+                Text(model.name(of: station) ?? "—")
+                    .foregroundStyle(model.name(of: station) == nil ? .secondary : .primary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("DAB")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .opacity(model.isOnDab(station) ? 1 : 0)
+                    .help("Also on DAB (same identifier)")
+                Text(station.pi.map { String(format: "%04X", $0) } ?? "")
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 40, alignment: .leading)
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(current ? Color.accentColor.opacity(0.25) : hovered == station.frequencyHz ? Color.primary.opacity(0.08) : .clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 ? station.frequencyHz : (hovered == station.frequencyHz ? nil : hovered) }
     }
 }
 
 /// DAB (devices): the ensembles found by a scan, and their services.
 struct EnsemblesMenu: View {
     @Bindable var model: RadioModel
+    @State private var shown = false
 
     var body: some View {
         HStack(spacing: 6) {
-            Menu {
-                if model.scanning {
-                    Button("Stop the scan") { model.cancelScan() }
-                } else {
-                    Button("Scan the channels") { model.scanDab() }
-                }
-                ForEach(model.ensembles, id: \.channel) { ensemble in
-                    Divider()
-                    Section("\(ensemble.channel)  \(ensemble.label ?? "—")") {
-                        ForEach(ensemble.services, id: \.sid) { service in
-                            Button(service.label) { model.play(service, of: ensemble) }
-                        }
-                    }
-                }
-            } label: {
+            Button { shown.toggle() } label: {
                 Label(label, systemImage: "list.bullet")
             }
-            .fixedSize()
             .help("Ensembles found by a scan")
+            .popover(isPresented: $shown, arrowEdge: .bottom) {
+                ServiceList(model: model) { shown = false }
+            }
             if model.scanning {
                 ProgressView(value: model.scanProgress).frame(width: 60)
             }
@@ -652,5 +706,88 @@ struct EnsemblesMenu: View {
     private var label: String {
         let services = model.ensembles.reduce(0) { $0 + $1.services.count }
         return services == 0 ? "Services" : "\(services) services"
+    }
+}
+
+/// The DAB services listed, by ensemble: name, FM frequency (same
+/// identifier), SId.
+struct ServiceList: View {
+    @Bindable var model: RadioModel
+    let close: () -> Void
+    @State private var hovered: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                if model.scanning {
+                    Button("Stop the scan") { model.cancelScan() }
+                } else {
+                    Button("Scan the channels") { model.scanDab() }
+                }
+                Spacer()
+            }
+            if model.ensembles.isEmpty {
+                Text("No ensembles yet: scan.").foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(model.ensembles, id: \.channel) { ensemble in
+                            HStack(spacing: 10) {
+                                Text(ensemble.channel)
+                                    .monospacedDigit()
+                                    .frame(width: 48, alignment: .trailing)
+                                Text(ensemble.label ?? "—")
+                            }
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.top, 10)
+                            .padding(.bottom, 3)
+                            ForEach(ensemble.services, id: \.sid) { row($0, of: ensemble) }
+                        }
+                    }
+                }
+                .frame(maxHeight: 460)
+            }
+        }
+        .padding(12)
+        .frame(width: 350)
+    }
+
+    private func row(_ service: DabService, of ensemble: ScanEnsemble) -> some View {
+        let key = "\(ensemble.channel).\(service.sid)"
+        let current = model.band == .dab && model.dabChannel?.name == ensemble.channel && model.dabService == service.sid
+        let fm = model.fmStation(of: service)
+        return Button {
+            model.play(service, of: ensemble)
+            close()
+        } label: {
+            HStack(spacing: 10) {
+                Text(fm.map { String(format: "%.1f", $0.frequencyHz / 1e6) } ?? "")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 48, alignment: .trailing)
+                    .help("Also on FM (same identifier)")
+                Text(service.label.trimmingCharacters(in: .whitespaces))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(service.coding == "DAB+" || service.coding == nil ? "" : service.coding!)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(String(format: service.sid > 0xFFFF ? "%08X" : "%04X", service.sid))
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 40, alignment: .leading)
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(current ? Color.accentColor.opacity(0.25) : hovered == key ? Color.primary.opacity(0.08) : .clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 ? key : (hovered == key ? nil : hovered) }
     }
 }
