@@ -42,13 +42,26 @@ struct Sidebar: View {
                     Text("None plugged in").foregroundStyle(.secondary)
                 }
                 ForEach(model.usb.receivers) { device in
+                    // Held by another application: it cannot be opened here.
+                    let holder = device.ownerProcess.flatMap { $0.pid == ProcessInfo.processInfo.processIdentifier ? nil : $0 }
                     VStack(alignment: .leading, spacing: 1) {
                         Label(device.sdr?.name ?? device.product, systemImage: "antenna.radiowaves.left.and.right")
+                        if let holder {
+                            Text("In use by \(holder.name)")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                         Text([device.serial.map { "serial \($0)" }, "port \(device.portPath)"].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     .tag(RadioSource.device(device.locationID))
+                    .contextMenu {
+                        if let holder, let app = NSRunningApplication(processIdentifier: holder.pid) {
+                            // Asked to quit, as from its menu: it can save and refuse.
+                            Button("Quit \(app.localizedName ?? holder.name)") { app.terminate() }
+                        }
+                    }
                 }
             }
             Section("Recordings") {
@@ -208,7 +221,8 @@ struct StationView: View {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 3) {
                 GridRow {
                     field("PI", rds.map { $0.pi == 0 ? "—" : String(format: "%04X", $0.pi) } ?? "—")
-                    field("Type", rds?.programType ?? "—")
+                    // PTY 0 is "None": no type given.
+                    field("Type", rds.flatMap { $0.programType == "None" ? nil : $0.programType } ?? "—")
                     field("Clock", rds?.clock ?? "—")
                 }
                 GridRow {

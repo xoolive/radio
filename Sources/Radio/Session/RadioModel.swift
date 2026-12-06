@@ -324,6 +324,11 @@ final class RadioModel {
                 error = "This SDR is not supported (RTL-SDR, Airspy)."
                 return
             }
+            // Held by another application: opened once it lets go.
+            if let holder = device.ownerProcess, holder.pid != ProcessInfo.processInfo.processIdentifier {
+                retryLater("In use by \(holder.name)")
+                return
+            }
             input = uri
         }
         let bridge = SessionBridge(model: self, player: player)

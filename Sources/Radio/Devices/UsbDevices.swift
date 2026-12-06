@@ -62,6 +62,15 @@ struct UsbDevice: Identifiable, Sendable, Equatable {
         return result
     }
 
+    /// The process holding the device (`UsbExclusiveOwner` is "pid N, Name").
+    var ownerProcess: (pid: Int32, name: String)? {
+        guard let owner, owner.hasPrefix("pid ") else { return nil }
+        let parts = owner.dropFirst(4).split(separator: ",", maxSplits: 1)
+        guard let pid = parts.first.flatMap({ Int32($0.trimmingCharacters(in: .whitespaces)) }) else { return nil }
+        let name = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : "pid \(pid)"
+        return (pid, name)
+    }
+
     var portPath: String { "\(bus)-" + ports.map(String.init).joined(separator: ".") }
     var identifiers: String { String(format: "%04x:%04x", vendorID, productID) }
     var isHub: Bool { !children.isEmpty || product.localizedCaseInsensitiveContains("hub") }
@@ -85,10 +94,20 @@ final class UsbMonitor {
     @ObservationIgnored private var port: IONotificationPortRef?
     @ObservationIgnored private var iterators: [io_iterator_t] = []
     @ObservationIgnored private var pending: DispatchWorkItem?
+    /// Called when a device is plugged, unplugged, claimed or released.
+    @ObservationIgnored var onChange: (() -> Void)?
 
     init() {
         refresh()
         watch()
+        // Claiming a device (another application opening it) sends no
+        // notification: read again while a receiver is plugged.
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.receivers.isEmpty else { return }
+                self.refresh()
+            }
+        }
     }
 
     /// Every SDR receiver, depth first.
@@ -130,7 +149,10 @@ final class UsbMonitor {
                 devices: grouped[bus]!.sorted { $0.locationID < $1.locationID }
             )
         }
-        if result != buses { buses = result }
+        if result != buses {
+            buses = result
+            onChange?()
+        }
     }
 
     // MARK: IOKit
