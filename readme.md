@@ -32,7 +32,19 @@ HD Radio later.
 
 ## Building
 
+macOS 14 or later, Xcode (Swift 6) and Rust.
+
 ```sh
-scripts/build-ffi.sh   # desperado's libraries (needs ../desperado and Rust)
+scripts/build-ffi.sh   # desperado's decoders, as a static library and its Swift API
 scripts/run.sh [recordings…]
 ```
+
+`build-ffi.sh` builds the desperado release named in `ffi/Cargo.toml`. A
+desperado repository next to this one (`../desperado`), or one named by
+`DESPERADO=path`, is used instead, to work on both together;
+`DESPERADO=release` keeps the release.
+
+## License
+
+MIT (see `license.md`). The application includes desperado (MIT), UniFFI
+(MPL-2.0) and the Fraunhofer FDK AAC library (its own license) for DAB+.

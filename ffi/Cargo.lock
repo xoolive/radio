@@ -687,7 +687,8 @@ dependencies = [
 
 [[package]]
 name = "dabradio"
-version = "0.5.2"
+version = "0.6.0"
+source = "git+https://github.com/xoolive/desperado?tag=v0.6.0#cef1aff966ac9864c36e384aa8b67a4ec4000ecf"
 dependencies = [
  "desperado",
  "fdk-aac",
@@ -769,7 +770,8 @@ dependencies = [
 
 [[package]]
 name = "desperado"
-version = "0.5.2"
+version = "0.6.0"
+source = "git+https://github.com/xoolive/desperado?tag=v0.6.0#cef1aff966ac9864c36e384aa8b67a4ec4000ecf"
 dependencies = [
  "async-compression",
  "biquad",
@@ -789,7 +791,8 @@ dependencies = [
 
 [[package]]
 name = "desperado-ffi"
-version = "0.5.2"
+version = "0.6.0"
+source = "git+https://github.com/xoolive/desperado?tag=v0.6.0#cef1aff966ac9864c36e384aa8b67a4ec4000ecf"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -942,7 +945,8 @@ checksum = "0ce7134b9999ecaf8bcd65542e436736ef32ddca1b3e06094cb6ec5755203b80"
 
 [[package]]
 name = "fmradio"
-version = "0.5.2"
+version = "0.6.0"
+source = "git+https://github.com/xoolive/desperado?tag=v0.6.0#cef1aff966ac9864c36e384aa8b67a4ec4000ecf"
 dependencies = [
  "approx",
  "clap",
@@ -2043,7 +2047,8 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rs-hackrf"
-version = "0.5.2"
+version = "0.6.0"
+source = "git+https://github.com/xoolive/desperado?tag=v0.6.0#cef1aff966ac9864c36e384aa8b67a4ec4000ecf"
 dependencies = [
  "nusb",
  "thiserror 2.0.21",
@@ -2052,7 +2057,8 @@ dependencies = [
 
 [[package]]
 name = "rs-rtl"
-version = "0.5.2"
+version = "0.6.0"
+source = "git+https://github.com/xoolive/desperado?tag=v0.6.0#cef1aff966ac9864c36e384aa8b67a4ec4000ecf"
 dependencies = [
  "nusb",
  "thiserror 2.0.21",
@@ -2061,7 +2067,8 @@ dependencies = [
 
 [[package]]
 name = "rs-spy"
-version = "0.5.2"
+version = "0.6.0"
+source = "git+https://github.com/xoolive/desperado?tag=v0.6.0#cef1aff966ac9864c36e384aa8b67a4ec4000ecf"
 dependencies = [
  "num-complex",
  "nusb",

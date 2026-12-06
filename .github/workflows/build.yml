@@ -1,0 +1,53 @@
+# Radio.app for macOS (Apple silicon and Intel), on every push and pull
+# request; on a v* tag, attached to a GitHub release.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  app:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ffi/target
+          key: cargo-${{ hashFiles('ffi/Cargo.lock') }}
+          restore-keys: cargo-
+
+      - name: desperado's decoders
+        run: DESPERADO=release scripts/build-ffi.sh
+
+      - name: Radio.app (universal)
+        run: |
+          NO_OPEN=1 UNIVERSAL=1 scripts/run.sh
+          lipo -info build/Radio.app/Contents/MacOS/Radio
+
+      - name: Zip
+        run: ditto -c -k --keepParent build/Radio.app Radio.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Radio
+          path: Radio.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" Radio.zip --generate-notes --title "Radio $GITHUB_REF_NAME"

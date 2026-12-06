@@ -3,12 +3,15 @@
 set -e
 cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
-swift build -c "$CONFIG"
+# UNIVERSAL=1: Apple silicon and Intel (the Rust library must hold both).
+BUILD="-c $CONFIG"
+[ -z "$UNIVERSAL" ] || BUILD="$BUILD --arch arm64 --arch x86_64"
+swift build $BUILD
 APP="build/Radio.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Resources/* "$APP/Contents/Resources/"
-cp "$(swift build -c "$CONFIG" --show-bin-path)/Radio" "$APP/Contents/MacOS/Radio"
+cp "$(swift build $BUILD --show-bin-path)/Radio" "$APP/Contents/MacOS/Radio"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

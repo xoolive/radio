@@ -1,0 +1,4 @@
+# Fetch git dependencies with the git command, as the user has it set up
+# (an https URL rewritten to ssh, credentials).
+[net]
+git-fetch-with-cli = true

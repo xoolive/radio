@@ -1,5 +1,6 @@
 # Radio's Rust libraries in one static library (one Rust runtime): each
-# binding crate stays in its repository. Built by scripts/build-ffi.sh.
+# binding crate stays in its repository. Built by scripts/build-ffi.sh,
+# which takes a desperado next to this repository instead, if there is one.
 [package]
 name = "radio-ffi"
 version = "0.1.0"
@@ -15,7 +16,7 @@ name = "uniffi-bindgen"
 path = "src/bindgen.rs"
 
 [dependencies]
-desperado-ffi = { path = "../../desperado/crates/desperado-ffi" }
+desperado-ffi = { git = "https://github.com/xoolive/desperado", tag = "v0.6.0" }
 uniffi = { version = "0.33", features = ["cli"] }
 
 [profile.release]
