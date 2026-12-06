@@ -30,6 +30,20 @@ interfaces.
 
 HD Radio later.
 
+## Download
+
+Each build on GitHub Actions leaves a universal `Radio.app` (Apple silicon
+and Intel) as an artifact of its run, and each `v*` tag a release. The app
+is not notarized yet: macOS offers to move it to the Bin. Remove the
+quarantine macOS puts on downloads, then open it:
+
+```sh
+xattr -dr com.apple.quarantine Radio.app
+```
+
+(or choose "Done", then Open Anyway in System Settings → Privacy &
+Security).
+
 ## Building
 
 macOS 14 or later, Xcode (Swift 6) and Rust.
