@@ -142,10 +142,12 @@ struct WaterfallView: View {
         if (0...1).contains(fraction) {
             let x = fraction * size.width
             Path { path in
-                path.move(to: CGPoint(x: x, y: label == nil ? size.height - 8 : 12))
+                // A tick at the bottom; a frequency: from top to bottom, fine,
+                // its label drawn over it.
+                path.move(to: CGPoint(x: x, y: label == nil ? size.height - 8 : 0))
                 path.addLine(to: CGPoint(x: x, y: size.height))
             }
-            .stroke(colour, style: StrokeStyle(lineWidth: 1, dash: label == nil ? [] : [2, 2]))
+            .stroke(colour, style: StrokeStyle(lineWidth: label == nil ? 1 : 0.5, dash: label == nil ? [] : [2, 2]))
             if let label {
                 Text(label)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
