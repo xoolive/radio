@@ -3,7 +3,8 @@
 # ffi/Cargo.toml names) into one static library and the Swift API:
 #   Vendor/RadioFFI/RadioFFI.xcframework
 #   Vendor/Desperado/Desperado.swift
-# Apple silicon always; Intel too when its Rust target is installed.
+# Apple silicon; UNIVERSAL=1 adds Intel (GitHub Actions; needs its Rust
+# target).
 # A desperado repository next to this one (or DESPERADO=path) is used
 # instead of the release, to work on both together; DESPERADO=release
 # keeps the release.
@@ -22,7 +23,7 @@ else
 fi
 cd ffi
 TARGETS="aarch64-apple-darwin"
-rustup target list --installed | grep -q x86_64-apple-darwin && TARGETS="$TARGETS x86_64-apple-darwin"
+[ -z "$UNIVERSAL" ] || TARGETS="$TARGETS x86_64-apple-darwin"
 LIBS=""
 for target in $TARGETS; do
     cargo build "$@" --release --lib --target "$target"

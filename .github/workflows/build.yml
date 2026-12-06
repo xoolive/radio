@@ -31,7 +31,7 @@ jobs:
           restore-keys: cargo-
 
       - name: desperado's decoders
-        run: DESPERADO=release scripts/build-ffi.sh
+        run: DESPERADO=release UNIVERSAL=1 scripts/build-ffi.sh
 
       - name: Radio.app (universal)
         run: |
