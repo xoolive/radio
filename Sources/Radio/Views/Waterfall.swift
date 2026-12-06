@@ -28,12 +28,19 @@ final class Waterfall {
         image = render()
     }
 
-    /// dB to colour, from the newest line's noise floor (its median) to
-    /// 45 dB above.
+    /// The colour scale, dBFS: fixed, as gqrx's, so that levels compare
+    /// from one moment (or band) to the next. Noise floors measured from
+    /// −72 (RTL-SDR, VDL2) to −49 dBFS (8 MS/s), signals up to −10.
+    static let scale: ClosedRange<Float> = -85 ... -15
+
+    /// dB to colour on the fixed scale. The spectrum's dB are the FFT's
+    /// power: a full-scale sine is at 20·log10(N/2) (N points, Hann window),
+    /// taken off to read dBFS.
     private func render() -> CGImage? {
         guard let newest = lines.first, !newest.isEmpty else { return nil }
-        let floor = newest.sorted()[newest.count / 2] - 3
-        let span: Float = 45
+        let fullScale = 20 * log10(Float(newest.count) / 2)
+        let floor = Self.scale.lowerBound + fullScale
+        let span = Self.scale.upperBound - Self.scale.lowerBound
         let width = newest.count
         let height = Self.height
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
