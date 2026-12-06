@@ -154,13 +154,22 @@ final class UsbMonitor {
                 productID: product,
                 product: name,
                 manufacturer: property(entry, "USB Vendor Name"),
-                serial: property(entry, "USB Serial Number"),
+                serial: property(entry, "USB Serial Number") ?? signatureSerial(entry),
                 owner: property(entry, "UsbExclusiveOwner"),
                 sdr: SdrModel.identify(vendor: vendor, product: product)
             )
             result.append((device, controller(of: entry)))
         }
         return result
+    }
+
+    /// The serial number when the device is claimed by a program: macOS
+    /// then drops "USB Serial Number", but keeps the signature (vendor and
+    /// product, two bytes each, then the serial number's characters).
+    private static func signatureSerial(_ entry: io_registry_entry_t) -> String? {
+        guard let signature: Data = property(entry, "UsbDeviceSignature"), signature.count > 4 else { return nil }
+        let characters = signature.dropFirst(4).prefix { (0x21..<0x7F).contains($0) }
+        return characters.isEmpty ? nil : String(decoding: characters, as: UTF8.self)
     }
 
     private static func property<T>(_ entry: io_registry_entry_t, _ key: String) -> T? {
