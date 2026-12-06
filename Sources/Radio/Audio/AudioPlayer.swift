@@ -11,6 +11,11 @@ final class AudioPlayer: @unchecked Sendable {
     private var count = 0
     private var primed = false
     private let lock = NSLock()
+    /// What was played last (mono), for Shazam.
+    private let historyCapacity = 48_000 * 13
+    private var history: [Float]
+    private var historyIndex = 0
+    private var historyCount = 0
     private let engine = AVAudioEngine()
     private var node: AVAudioSourceNode?
 
@@ -24,6 +29,21 @@ final class AudioPlayer: @unchecked Sendable {
 
     init() {
         ring = [Float](repeating: 0, count: capacity)
+        history = [Float](repeating: 0, count: historyCapacity)
+    }
+
+    /// The last seconds played (mono, 48 kHz), oldest first.
+    func recent(seconds: Double) -> [Float] {
+        lock.withLock {
+            let n = min(historyCount, Int(seconds * Self.rate))
+            let start = (historyIndex - n + historyCapacity) % historyCapacity
+            return (0..<n).map { history[(start + $0) % historyCapacity] }
+        }
+    }
+
+    /// Seconds played since the last flush (at most the history's length).
+    var played: Double {
+        lock.withLock { Double(historyCount) / Self.rate }
     }
 
     /// The buffer's fill, 0–1: live sources follow it to stay in step.
@@ -46,6 +66,9 @@ final class AudioPlayer: @unchecked Sendable {
                         right[k] = self.ring[(self.readIndex + 1) % self.capacity]
                         self.readIndex = (self.readIndex + 2) % self.capacity
                         self.count -= 2
+                        self.history[self.historyIndex] = (left[k] + right[k]) / 2
+                        self.historyIndex = (self.historyIndex + 1) % self.historyCapacity
+                        self.historyCount = min(self.historyCount + 1, self.historyCapacity)
                     } else {
                         self.primed = false
                         left[k] = 0
@@ -74,6 +97,7 @@ final class AudioPlayer: @unchecked Sendable {
             count = 0
             readIndex = 0
             primed = false
+            historyCount = 0
         }
     }
 

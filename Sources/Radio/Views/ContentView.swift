@@ -98,6 +98,7 @@ struct StationView: View {
                 }
                 .opacity(model.running ? 1 : 0.4)
                 if model.band == .dab { DabPanel(model: model) }
+                if model.band != .other { ShazamRow(model: model) }
                 recordingBar
                 if model.isLive { SdrControls(model: model) }
                 if let notice = model.notice {
@@ -248,6 +249,51 @@ struct StationView: View {
                 .foregroundStyle(active ? Color.red : Color.primary)
         }
         .help(active ? "Stop recording" : "Record to ~/Documents/data/radio/")
+    }
+}
+
+/// The song playing, on request: Shazam on the last seconds heard.
+struct ShazamRow: View {
+    @Bindable var model: RadioModel
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button { model.identify() } label: {
+                Label("Shazam", systemImage: "shazam.logo")
+            }
+            .disabled(!model.running || model.shazam == .listening)
+            .help("Recognise the song playing (the last 12 seconds)")
+            switch model.shazam {
+            case .idle:
+                EmptyView()
+            case .listening:
+                ProgressView().controlSize(.small)
+                Text("Listening…").foregroundStyle(.secondary)
+            case .notFound:
+                Text("No song recognised").foregroundStyle(.secondary)
+            case let .failed(message):
+                Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            case let .found(track):
+                AsyncImage(url: track.artwork) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                }
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(track.title).font(.headline).lineLimit(1)
+                    Text(track.artist).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .textSelection(.enabled)
+                if let url = track.url {
+                    Link(destination: url) { Image(systemName: "arrow.up.right.square") }
+                        .help("Open in Shazam")
+                }
+            }
+            Spacer()
+        }
+        .font(.callout)
     }
 }
 

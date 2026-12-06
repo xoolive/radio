@@ -16,6 +16,12 @@ enum RadioSource: Hashable {
     }
 }
 
+enum ShazamState: Equatable {
+    case idle, listening, notFound
+    case found(Shazam.Track)
+    case failed(String)
+}
+
 /// Tuner gain, as the controls set it.
 enum SdrGain: Equatable {
     case auto
@@ -46,6 +52,9 @@ final class RadioModel {
     private(set) var centerHz = 0.0
     private(set) var stationHz = 0.0
     private(set) var rds: Rds?
+    /// The song playing, as Shazam recognises it.
+    private(set) var shazam: ShazamState = .idle
+    @ObservationIgnored private var shazamTask: Task<Void, Never>?
     // DAB
     private(set) var ensemble: DabEnsemble?
     private(set) var dabService: UInt32?
@@ -355,8 +364,33 @@ final class RadioModel {
         player.prime = band == .dab ? 0.6 : 0.1
     }
 
+    /// The song playing: the last 12 seconds heard (waited for, after a
+    /// station switch) looked up in Shazam's catalogue.
+    func identify() {
+        shazamTask?.cancel()
+        shazam = .listening
+        shazamTask = Task { [weak self] in
+            let start = Date()
+            while let self, self.running, self.player.played < Shazam.window, Date().timeIntervalSince(start) < Shazam.window + 3 {
+                try? await Task.sleep(for: .milliseconds(250))
+                if Task.isCancelled { return }
+            }
+            guard let self else { return }
+            let samples = self.player.recent(seconds: Shazam.window)
+            do {
+                let track = try await Shazam.recognize(samples, rate: AudioPlayer.rate)
+                if Task.isCancelled { return }
+                self.shazam = track.map { .found($0) } ?? .notFound
+            } catch {
+                if !Task.isCancelled { self.shazam = .failed(error.localizedDescription) }
+            }
+        }
+    }
+
     /// What was decoded of the previous station.
     private func clearStation() {
+        shazamTask?.cancel()
+        shazam = .idle
         rds = nil
         ensemble = nil
         dabService = nil
