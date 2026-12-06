@@ -3,15 +3,24 @@
 set -e
 cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
-# UNIVERSAL=1: Apple silicon and Intel (the Rust library must hold both).
-BUILD="-c $CONFIG"
-[ -z "$UNIVERSAL" ] || BUILD="$BUILD --arch arm64 --arch x86_64"
-swift build $BUILD
+# UNIVERSAL=1: Apple silicon and Intel, built one after the other and
+# joined (the Rust library must hold both).
+if [ -n "$UNIVERSAL" ]; then
+    BIN="$(mktemp -d)"
+    for arch in arm64 x86_64; do
+        swift build -c "$CONFIG" --arch "$arch"
+        cp "$(swift build -c "$CONFIG" --arch "$arch" --show-bin-path)/Radio" "$BIN/Radio-$arch"
+    done
+    lipo -create -output "$BIN/Radio" "$BIN/Radio-arm64" "$BIN/Radio-x86_64"
+else
+    swift build -c "$CONFIG"
+    BIN="$(swift build -c "$CONFIG" --show-bin-path)"
+fi
 APP="build/Radio.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Resources/* "$APP/Contents/Resources/"
-cp "$(swift build $BUILD --show-bin-path)/Radio" "$APP/Contents/MacOS/Radio"
+cp "$BIN/Radio" "$APP/Contents/MacOS/Radio"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
