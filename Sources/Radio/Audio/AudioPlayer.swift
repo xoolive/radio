@@ -11,11 +11,14 @@ final class AudioPlayer: @unchecked Sendable {
     private var count = 0
     private var primed = false
     private let lock = NSLock()
-    /// What was played last (mono), for Shazam.
-    private let historyCapacity = 48_000 * 13
+    /// What was played last (mono), for Shazam and the transcript.
+    private let historyCapacity = 48_000 * 30
     private var history: [Float]
     private var historyIndex = 0
     private var historyCount = 0
+    /// Samples played since the start, flushes included: where the
+    /// transcript is in what was played.
+    private var historyTotal = 0
     private let engine = AVAudioEngine()
     private var node: AVAudioSourceNode?
 
@@ -38,6 +41,16 @@ final class AudioPlayer: @unchecked Sendable {
             let n = min(historyCount, Int(seconds * Self.rate))
             let start = (historyIndex - n + historyCapacity) % historyCapacity
             return (0..<n).map { history[(start + $0) % historyCapacity] }
+        }
+    }
+
+    /// What was played after a sample (counted as `historyTotal`), at most
+    /// what the history keeps, since the last flush; and where it ends.
+    func played(after mark: Int) -> (samples: [Float], end: Int) {
+        lock.withLock {
+            let n = min(historyCount, max(historyTotal - mark, 0))
+            let start = (historyIndex - n + historyCapacity) % historyCapacity
+            return ((0..<n).map { history[(start + $0) % historyCapacity] }, historyTotal)
         }
     }
 
@@ -69,6 +82,7 @@ final class AudioPlayer: @unchecked Sendable {
                         self.history[self.historyIndex] = (left[k] + right[k]) / 2
                         self.historyIndex = (self.historyIndex + 1) % self.historyCapacity
                         self.historyCount = min(self.historyCount + 1, self.historyCapacity)
+                        self.historyTotal += 1
                     } else {
                         self.primed = false
                         left[k] = 0

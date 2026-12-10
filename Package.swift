@@ -7,6 +7,8 @@ let package = Package(
     targets: [
         // desperado's receivers (Rust, UniFFI), built by scripts/build-ffi.sh.
         .binaryTarget(name: "RadioFFI", path: "Vendor/RadioFFI/RadioFFI.xcframework"),
+        // sherpa-onnx (SenseVoice), fetched by scripts/fetch-sherpa.sh.
+        .binaryTarget(name: "CSherpaOnnx", path: "Vendor/SherpaOnnx/CSherpaOnnx.xcframework"),
         .target(
             name: "Desperado",
             dependencies: ["RadioFFI"],
@@ -18,7 +20,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "Radio",
-            dependencies: ["Desperado"],
+            dependencies: ["Desperado", "CSherpaOnnx"],
             path: "Sources/Radio",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),

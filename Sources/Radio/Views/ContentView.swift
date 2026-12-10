@@ -69,29 +69,32 @@ struct Sidebar: View {
                     Text("Drop I/Q recordings here").foregroundStyle(.secondary)
                 }
                 ForEach(model.recordings, id: \.self) { url in
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 4) {
-                            if RadioModel.isInCloudOnly(url) {
-                                Image(systemName: "icloud.and.arrow.down").foregroundStyle(.secondary)
-                                    .help("In iCloud only: downloaded when played")
-                            }
-                            Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle)
-                        }
-                        if let info = captureInfo(path: url.path) {
-                            Text(String(format: "%.3f MHz · %@ MS/s · %@", info.centerHz / 1e6, megasamples(info.sampleRate), info.format))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .tag(RadioSource.file(url))
+                    RecordingRow(url: url)
+                        .tag(RadioSource.file(url))
                     .contextMenu {
+                        Button("Rename…") { renaming = url; newName = url.lastPathComponent }
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                         Button("Remove from the list") { model.forget(url) }
                     }
                 }
+                .onMove { model.moveRecordings(from: $0, to: $1) }
             }
         }
+        .alert("Rename the recording", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $newName)
+            Button("Rename") {
+                if let url = renaming { model.rename(url, to: newName) }
+                renaming = nil
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) { renaming = nil }
+        } message: {
+            Text("The file is renamed in its folder. Keep the date, frequency, sample rate and format; the words after them (channel, place, note) are free.")
+        }
     }
+
+    @State private var renaming: URL?
+    @State private var newName = ""
 }
 
 /// The station: what the fmradio TUI shows (frequency, RDS, level, mode),
@@ -113,6 +116,7 @@ struct StationView: View {
                 if model.band == .dab { DabPanel(model: model) }
                 recordingBar
                 if model.band != .other, model.shazam != .idle { ShazamResult(model: model) }
+                if model.transcript.isOn || !model.transcript.lines.isEmpty { TranscriptPanel(transcript: model.transcript) }
                 if model.isLive { SdrControls(model: model) }
                 if let notice = model.notice {
                     Label(notice, systemImage: "info.circle").foregroundStyle(.secondary).font(.callout)
@@ -262,6 +266,10 @@ struct StationView: View {
                 .help("Show in Finder")
             }
             if model.band != .other {
+                Button { model.toggleTranscript() } label: {
+                    Label("Transcript", systemImage: model.transcript.isOn ? "captions.bubble.fill" : "captions.bubble")
+                }
+                .help(model.transcript.isOn ? "Stop writing what is said" : "Write what is said, as it is heard (SenseVoice, Parakeet)")
                 Button { model.identify() } label: {
                     Label("Shazam", systemImage: "shazam.logo")
                 }
@@ -318,6 +326,93 @@ struct ShazamResult: View {
             }
         }
         .font(.callout)
+    }
+}
+
+/// What is said, written as it is heard: newest at the bottom, followed.
+struct TranscriptPanel: View {
+    @Bindable var transcript: Transcript
+
+    static let languages: [(code: String?, name: String)] = [
+        (nil, "Automatic"), ("zh", "Chinese"), ("yue", "Cantonese"), ("ja", "Japanese"), ("ko", "Korean"),
+        ("eu", "European (Parakeet)"),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Transcript").font(.caption).foregroundStyle(.secondary)
+                status
+                Spacer()
+                Picker("Language", selection: $transcript.language) {
+                    ForEach(Self.languages, id: \.name) { Text($0.name).tag($0.code) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .help("The language spoken (automatic: detected, then kept for the station)")
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(transcript.text, forType: .string)
+                } label: { Image(systemName: "doc.on.doc") }
+                .help("Copy the transcript")
+                .disabled(transcript.lines.isEmpty)
+                Button { transcript.clear() } label: { Image(systemName: "trash") }
+                    .help("Clear")
+                    .disabled(transcript.lines.isEmpty)
+            }
+            .buttonStyle(.borderless)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(transcript.lines) { line in
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(line.time.formatted(date: .omitted, time: .standard))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                                if line.music {
+                                    Label(line.text, systemImage: "music.note").foregroundStyle(.secondary)
+                                        .help("Music heard with it")
+                                } else {
+                                    Text(line.text)
+                                }
+                            }
+                        }
+                        if !transcript.partial.isEmpty {
+                            Text(transcript.partial).foregroundStyle(.secondary)
+                        }
+                        Color.clear.frame(height: 1).id("end")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                }
+                .frame(height: 180)
+                .onChange(of: transcript.lines.count) { proxy.scrollTo("end", anchor: .bottom) }
+                .onChange(of: transcript.partial) { proxy.scrollTo("end", anchor: .bottom) }
+            }
+        }
+        .font(.callout)
+        .padding(14)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder private var status: some View {
+        switch transcript.state {
+        case .off:
+            EmptyView()
+        case let .downloading(engine, fraction):
+            ProgressView(value: fraction).frame(width: 80).controlSize(.small)
+            Text("Downloading \(engine.name)… \(Int(fraction * 100)) %").font(.caption).foregroundStyle(.secondary)
+        case let .loading(engine):
+            ProgressView().controlSize(.small)
+            Text("Preparing \(engine.name)…").font(.caption).foregroundStyle(.secondary)
+        case .listening:
+            Image(systemName: "waveform").symbolEffect(.variableColor.iterative).foregroundStyle(.secondary)
+            Text(transcript.engine.map { [$0.name, transcript.language == nil ? transcript.detected.flatMap { $0 == "eu" ? "automatic" : $0 } : nil].compactMap { $0 }.joined(separator: " · ") }
+                ?? "Finding the language…")
+                .font(.caption).foregroundStyle(.secondary)
+        case let .failed(message):
+            Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
+        }
     }
 }
 

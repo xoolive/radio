@@ -50,6 +50,7 @@ macOS 14 or later, Xcode (Swift 6) and Rust.
 
 ```sh
 scripts/build-ffi.sh   # desperado's decoders, as a static library and its Swift API
+scripts/fetch-sherpa.sh  # sherpa-onnx, for transcripts, as a static xcframework in Vendor/
 scripts/run.sh [recordings…]
 ```
 
@@ -62,3 +63,5 @@ desperado repository next to this one (`../desperado`), or one named by
 
 MIT (see `license.md`). The application includes desperado (MIT), UniFFI
 (MPL-2.0) and the Fraunhofer FDK AAC library (its own license) for DAB+.
+Transcripts use sherpa-onnx (Apache-2.0); their models (SenseVoice,
+Parakeet, Silero VAD) are downloaded on first use, under their own licenses.

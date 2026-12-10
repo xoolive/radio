@@ -67,6 +67,8 @@ final class RadioModel {
     /// The song playing, as Shazam recognises it.
     private(set) var shazam: ShazamState = .idle
     @ObservationIgnored private var shazamTask: Task<Void, Never>?
+    /// What is said, written as it is heard (SenseVoice, Parakeet).
+    let transcript = Transcript()
     // DAB
     private(set) var ensemble: DabEnsemble?
     private(set) var dabService: UInt32?
@@ -164,6 +166,50 @@ final class RadioModel {
         if selection == .file(url) { stop(); selection = nil }
         recordings.removeAll { $0 == url }
         UserDefaults.standard.set(recordings.map(\.path), forKey: "recordings")
+    }
+
+    /// The sidebar's order, as dragged.
+    func moveRecordings(from offsets: IndexSet, to destination: Int) {
+        recordings.move(fromOffsets: offsets, toOffset: destination)
+        UserDefaults.standard.set(recordings.map(\.path), forKey: "recordings")
+    }
+
+    /// Renames the file itself, in its folder. The name must still say the
+    /// same centre, sample rate and format, since the decoders read them
+    /// there. The recording keeps its place in the list and its settings.
+    func rename(_ url: URL, to name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != url.lastPathComponent else { return }
+        guard !name.contains("/"), !name.hasPrefix(".") else { error = "\(name): not a file name"; return }
+        let target = url.deletingLastPathComponent().appendingPathComponent(name)
+        guard let before = captureInfo(path: url.path), let after = captureInfo(path: target.path),
+              after.centerHz == before.centerHz, after.sampleRate == before.sampleRate, after.format == before.format else {
+            error = "\(name): this name no longer says the same centre, sample rate and format"
+            return
+        }
+        guard !FileManager.default.fileExists(atPath: target.path) else {
+            error = "\(name): a file of this name is already there"
+            return
+        }
+        let playing = selection == .file(url)
+        if playing { stop(); selection = nil }
+        do {
+            try FileManager.default.moveItem(at: url, to: target)
+        } catch {
+            self.error = "\(url.lastPathComponent): \(error.localizedDescription)"
+            if playing { select(.file(url)) }
+            return
+        }
+        if let index = recordings.firstIndex(of: url) { recordings[index] = target }
+        UserDefaults.standard.set(recordings.map(\.path), forKey: "recordings")
+        let defaults = UserDefaults.standard
+        for prefix in ["fm.region.file.", "fm.stations.file."] {
+            if let value = defaults.object(forKey: prefix + url.path) {
+                defaults.set(value, forKey: prefix + target.path)
+                defaults.removeObject(forKey: prefix + url.path)
+            }
+        }
+        if playing { select(.file(target)) }
     }
 
     func select(_ source: RadioSource) {
@@ -411,10 +457,24 @@ final class RadioModel {
         }
     }
 
+    /// The transcript, on or off: what is played from now on, written.
+    func toggleTranscript() {
+        if transcript.isOn {
+            transcript.stop()
+            return
+        }
+        let player = player
+        transcript.start(played: { player.played(after: $0) }) { [weak self] in
+            // A recording's own time; the time heard, live.
+            self.flatMap { $0.isLive ? nil : $0.time }.map { Date(timeIntervalSince1970: $0) } ?? Date()
+        }
+    }
+
     /// What was decoded of the previous station.
     private func clearStation() {
         shazamTask?.cancel()
         shazam = .idle
+        transcript.reset()
         namesHeard = [:]
         rds = nil
         ensemble = nil
@@ -462,6 +522,7 @@ final class RadioModel {
         liveTimer?.invalidate()
         liveTimer = nil
         stopAudioRecording()
+        transcript.suspend()
         let session = self.session
         self.session = nil
         running = false
@@ -776,6 +837,7 @@ final class RadioModel {
         dls = nil
         slide = nil
         player.flush()
+        transcript.reset()
         try? session?.setDabService(sid: sid)
         if let sid, let id = ensemble?.id { UserDefaults.standard.set(Int(sid), forKey: "dab.\(id)") }
     }
