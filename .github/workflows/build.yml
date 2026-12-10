@@ -33,6 +33,9 @@ jobs:
       - name: desperado's decoders
         run: DESPERADO=release UNIVERSAL=1 scripts/build-ffi.sh
 
+      - name: sherpa-onnx (transcripts)
+        run: scripts/fetch-sherpa.sh
+
       - name: Radio.app (universal)
         run: |
           NO_OPEN=1 UNIVERSAL=1 scripts/run.sh
