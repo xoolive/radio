@@ -109,6 +109,7 @@ struct StationView: View {
                 header
                 if !model.isLive { Transport(model: model) }
                 if model.band == .fm { rdsPanel }
+                if model.band == .fm, let cdr = model.cdr { CdrPanel(model: model, cdr: cdr) }
                 WaterfallView(waterfall: model.waterfall, stationHz: model.stationHz, stationLabel: model.dabChannel?.name) {
                     model.setStation(model.band == .dab ? $0 : snap($0))
                 }
@@ -443,14 +444,21 @@ struct ReceptionMeter: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
-            row("Signal", reception?.fic, help: "The ensemble's description (FIC) decoded")
-            row("Audio", reception?.audio, help: "The service's audio decoded (DAB+ superframes, DAB MPEG frames)")
+            Meter(name: "Signal", value: reception?.fic, help: "The ensemble's description (FIC) decoded")
+            Meter(name: "Audio", value: reception?.audio, help: "The service's audio decoded (DAB+ superframes, DAB MPEG frames)")
         }
     }
+}
 
-    private func row(_ name: String, _ value: Float?, help: String) -> some View {
+/// A share decoded, 0–1.
+struct Meter: View {
+    let name: String
+    let value: Float?
+    let help: String
+
+    var body: some View {
         let fraction = CGFloat(min(max(value ?? 0, 0), 1))
-        return HStack(spacing: 6) {
+        HStack(spacing: 6) {
             Text(name).font(.caption).foregroundStyle(.secondary)
             GeometryReader { g in
                 ZStack(alignment: .leading) {
@@ -638,6 +646,90 @@ struct DabPanel: View {
         }
         .padding(12)
         .frame(maxHeight: .infinity)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+/// China Digital Radio next to an FM station: its services to choose from,
+/// and the FM sound.
+struct CdrPanel: View {
+    @Bindable var model: RadioModel
+    let cdr: CdrReception
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            services
+                .frame(width: 260)
+            nowPlaying
+                .frame(maxWidth: .infinity)
+        }
+        .frame(height: 84 + 28 * CGFloat(cdr.services.count))
+    }
+
+    private var services: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("China Digital Radio").font(.headline).lineLimit(1)
+                Spacer()
+                Text("CDR").font(.caption).foregroundStyle(.secondary)
+            }
+            List(selection: Binding(get: { Choice(service: model.cdrService) }, set: { model.selectCdrService($0?.service) })) {
+                row("FM", detail: "analogue").tag(Choice(service: nil))
+                ForEach(cdr.services, id: \.self) { service in
+                    row(name(service), detail: "DRA+").tag(Choice(service: service))
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// A row's value: a service, or the FM sound.
+    private struct Choice: Hashable {
+        let service: UInt16?
+    }
+
+    /// No names are broadcast, only numbers.
+    private func name(_ service: UInt16) -> String { "Service \(service)" }
+
+    private func row(_ name: String, detail: String) -> some View {
+        HStack {
+            Text(name).lineLimit(1)
+            Spacer()
+            Text(detail).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+
+    /// No service can be heard: not enough of the data gets through.
+    private var tooWeak: Bool { cdr.audio.map { $0 < 0.5 } ?? false }
+
+    private var nowPlaying: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(cdr.playing.map(name) ?? "FM").font(.system(size: 24, weight: .bold))
+                Spacer()
+                Text(String(format: "MER %.1f dB", cdr.merDb))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .help("Modulation error ratio: about 8 dB are needed")
+            }
+            Group {
+                if tooWeak {
+                    Label("Digital signal too weak to be heard", systemImage: "antenna.radiowaves.left.and.right.slash")
+                } else if let service = model.cdrService, cdr.playing != service {
+                    Text("Waiting for \(name(service))…")
+                } else {
+                    Text(cdr.playing == nil ? "Analogue sound" : "Digital sound, 48 kHz stereo")
+                }
+            }
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+            Spacer(minLength: 0)
+            Meter(name: "Digital", value: cdr.audio, help: "The digital services' data decoded")
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
     }
 }

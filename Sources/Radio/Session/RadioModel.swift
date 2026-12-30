@@ -69,6 +69,10 @@ final class RadioModel {
     @ObservationIgnored private var shazamTask: Task<Void, Never>?
     /// What is said, written as it is heard (SenseVoice, Parakeet).
     let transcript = Transcript()
+    /// China Digital Radio next to the FM station, when there is.
+    private(set) var cdr: CdrReception?
+    /// The CDR service chosen; nil for the FM sound.
+    private(set) var cdrService: UInt16?
     // DAB
     private(set) var ensemble: DabEnsemble?
     private(set) var dabService: UInt32?
@@ -477,6 +481,8 @@ final class RadioModel {
         transcript.reset()
         namesHeard = [:]
         rds = nil
+        cdr = nil
+        cdrService = nil
         ensemble = nil
         dabService = nil
         dls = nil
@@ -842,6 +848,18 @@ final class RadioModel {
         if let sid, let id = ensemble?.id { UserDefaults.standard.set(Int(sid), forKey: "dab.\(id)") }
     }
 
+    /// FM: a service of the station's digital signal (CDR) in place of the
+    /// FM sound, which stays until the service has sound; nil for FM.
+    func selectCdrService(_ service: UInt16?) {
+        guard service != cdrService else { return }
+        cdrService = service
+        shazamTask?.cancel()
+        shazam = .idle
+        player.flush()
+        transcript.reset()
+        try? session?.setCdrService(service: service)
+    }
+
     func setGain(_ gain: SdrGain) {
         self.gain = gain
         guard let session else { return }
@@ -889,7 +907,7 @@ final class RadioModel {
             name = "dab_\(stamp)_\(dabChannel?.name ?? "")" + (dabService.map { String(format: "_%04X", $0) } ?? "")
         } else {
             let pi = rds.flatMap { $0.pi == 0 ? nil : String(format: "_%04X", $0.pi) } ?? ""
-            name = String(format: "fm_%@_%.0f", stamp, stationHz) + pi
+            name = String(format: "fm_%@_%.0f", stamp, stationHz) + pi + (cdrService.map { "_cdr\($0)" } ?? "")
         }
         do {
             let recorder = try AudioRecorder(kind, in: Self.recordingsFolder, name: name)
@@ -965,6 +983,12 @@ final class RadioModel {
         station.programType = rds.programType == "None" ? station.programType : rds.programType
         stations[index] = station
         saveStations()
+    }
+
+    fileprivate func received(_ cdr: CdrReception?) {
+        // Late, from the station before.
+        if let cdr, abs(cdr.stationHz - stationHz) >= 1_000 { return }
+        self.cdr = cdr
     }
 
     fileprivate func received(_ ensemble: DabEnsemble) {
@@ -1089,6 +1113,7 @@ final class SessionBridge: SessionListener, @unchecked Sendable {
     }
 
     func onRds(rds: Rds) { main { $0.received(rds) } }
+    func onCdr(reception: CdrReception?) { main { $0.received(reception) } }
     func onEnsemble(ensemble: DabEnsemble) { main { $0.received(ensemble) } }
     func onDls(text: String) { main { $0.received(dls: text) } }
     func onReception(reception: DabReception) { main { $0.received(reception) } }
