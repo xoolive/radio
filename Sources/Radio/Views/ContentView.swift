@@ -108,12 +108,12 @@ struct StationView: View {
             VStack(alignment: .leading, spacing: 16) {
                 header
                 if !model.isLive { Transport(model: model) }
-                if model.band == .fm { rdsPanel }
-                if model.band == .fm, let digital = model.digital { DigitalPanel(model: model, digital: digital) }
                 WaterfallView(waterfall: model.waterfall, stationHz: model.stationHz, stationLabel: model.dabChannel?.name) {
                     model.setStation(model.band == .dab ? $0 : snap($0))
                 }
                 .opacity(model.running ? 1 : 0.4)
+                if model.band == .fm { rdsPanel }
+                if model.band == .fm, let digital = model.digital { DigitalPanel(model: model, digital: digital) }
                 if model.band == .dab { DabPanel(model: model) }
                 recordingBar
                 if model.band != .other, model.shazam != .idle { ShazamResult(model: model) }
