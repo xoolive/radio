@@ -69,6 +69,11 @@ final class RadioModel {
     @ObservationIgnored private var shazamTask: Task<Void, Never>?
     /// What is said, written as it is heard (SenseVoice, Parakeet).
     let transcript = Transcript()
+    /// The digital services next to the FM station (China Digital Radio, HD
+    /// Radio), when there are.
+    private(set) var digital: DigitalReception?
+    /// The one chosen; nil for the FM sound.
+    private(set) var digitalService: UInt16?
     // DAB
     private(set) var ensemble: DabEnsemble?
     private(set) var dabService: UInt32?
@@ -86,6 +91,10 @@ final class RadioModel {
         didSet { try? session?.setStereo(stereo: stereo) }
     }
     private(set) var gain: SdrGain = .auto
+    /// Power on the antenna connector while listening. Not remembered, and
+    /// off again for another source: the next antenna may not stand it.
+    private(set) var biasTee = false
+    @ObservationIgnored private var biasTeeTask: Task<Void, Never>?
     private(set) var error: String?
     /// What is going on besides decoding (an iCloud download).
     private(set) var notice: String?
@@ -217,6 +226,7 @@ final class RadioModel {
         stop()
         selection = source
         selectedDevice = device
+        biasTee = false
         fmRegion = FmRegion(rawValue: UserDefaults.standard.string(forKey: regionKey) ?? "") ?? .auto
         defer { loadStations() }
         switch source {
@@ -375,7 +385,7 @@ final class RadioModel {
                 retryLater("In use by \(holder.name)")
                 return
             }
-            input = uri
+            input = biasTee ? uri + (uri.contains("?") ? "&" : "?") + "bias_tee=1" : uri
         }
         let bridge = SessionBridge(model: self, player: player)
         do {
@@ -477,6 +487,8 @@ final class RadioModel {
         transcript.reset()
         namesHeard = [:]
         rds = nil
+        digital = nil
+        digitalService = nil
         ensemble = nil
         dabService = nil
         dls = nil
@@ -842,10 +854,44 @@ final class RadioModel {
         if let sid, let id = ensemble?.id { UserDefaults.standard.set(Int(sid), forKey: "dab.\(id)") }
     }
 
+    /// FM: a digital service next to the station in place of the FM
+    /// sound, which stays until the service has sound; nil for FM.
+    func selectDigitalService(_ service: UInt16?) {
+        guard service != digitalService else { return }
+        digitalService = service
+        shazamTask?.cancel()
+        shazam = .idle
+        player.flush()
+        transcript.reset()
+        try? session?.setDigitalService(service: service)
+    }
+
     func setGain(_ gain: SdrGain) {
         self.gain = gain
         guard let session else { return }
         Task.detached { try? session.setGain(gain: gain.setting) }
+    }
+
+    func setBiasTee(_ on: Bool) {
+        guard on != biasTee else { return }
+        biasTee = on
+        guard let session else { return }
+        // One at a time, for the last one asked to win.
+        biasTeeTask = Task.detached { [weak self, previous = biasTeeTask] in
+            await previous?.value
+            do {
+                try session.setBiasTee(on: on)
+            } catch {
+                await self?.biasTeeFailed(on, session, "\(error)")
+            }
+        }
+    }
+
+    /// The switch shows what the device does, not what was asked.
+    private func biasTeeFailed(_ on: Bool, _ session: RadioSession, _ message: String) {
+        guard self.session === session, biasTee == on else { return }
+        biasTee = !on
+        error = "Bias tee: \(message)"
     }
 
     func setSampleRate(_ rate: UInt32) {
@@ -888,8 +934,10 @@ final class RadioModel {
             // The channel and the service (its SId).
             name = "dab_\(stamp)_\(dabChannel?.name ?? "")" + (dabService.map { String(format: "_%04X", $0) } ?? "")
         } else {
+            // As _703 (China Digital Radio), _HD2 (HD Radio).
+            let digitalName = digital?.services.first { $0.id == digitalService }.map { "_\($0.name)" } ?? ""
             let pi = rds.flatMap { $0.pi == 0 ? nil : String(format: "_%04X", $0.pi) } ?? ""
-            name = String(format: "fm_%@_%.0f", stamp, stationHz) + pi
+            name = String(format: "fm_%@_%.0f", stamp, stationHz) + pi + digitalName
         }
         do {
             let recorder = try AudioRecorder(kind, in: Self.recordingsFolder, name: name)
@@ -965,6 +1013,12 @@ final class RadioModel {
         station.programType = rds.programType == "None" ? station.programType : rds.programType
         stations[index] = station
         saveStations()
+    }
+
+    fileprivate func received(_ digital: DigitalReception?) {
+        // Late, from the station before.
+        if let digital, abs(digital.stationHz - stationHz) >= 1_000 { return }
+        self.digital = digital
     }
 
     fileprivate func received(_ ensemble: DabEnsemble) {
@@ -1089,6 +1143,7 @@ final class SessionBridge: SessionListener, @unchecked Sendable {
     }
 
     func onRds(rds: Rds) { main { $0.received(rds) } }
+    func onDigital(reception: DigitalReception?) { main { $0.received(reception) } }
     func onEnsemble(ensemble: DabEnsemble) { main { $0.received(ensemble) } }
     func onDls(text: String) { main { $0.received(dls: text) } }
     func onReception(reception: DabReception) { main { $0.received(reception) } }

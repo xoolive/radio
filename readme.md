@@ -11,6 +11,9 @@ interfaces.
   Airspy).
 - FM: stereo, RDS (name, text, PI, type, clock, alternative frequencies),
   level.
+- China Digital Radio (CDR) and HD Radio: when an FM station carries one, its
+  digital services to choose from next to the FM sound; for HD Radio, with
+  their names and what they play.
 - DAB and DAB+: the ensemble's services to choose from, the one playing
   with its text (DLS) and slideshow; reception quality (FIC, audio).
 - Scans: the FM band (stations found on the spectrum, named by RDS) and the
@@ -25,10 +28,9 @@ interfaces.
 - Recordings: pause, back and forward, a position slider.
 - Records the I/Q as received (GQRX-named, readable again), the audio as
   WAV or AAC (`.m4a`), into `~/Documents/data/radio/<year>/`.
-- SDRs: gain (automatic, the RTL-SDR tuner's values, Airspy stages) and
-  sample rate, changed while receiving.
-
-HD Radio later.
+- SDRs: gain (automatic, the RTL-SDR tuner's values, Airspy stages), sample
+  rate and bias tee (power for an amplifier through the antenna cable; off
+  by default), changed while receiving.
 
 ## Download
 
