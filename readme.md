@@ -28,8 +28,9 @@ interfaces.
 - Recordings: pause, back and forward, a position slider.
 - Records the I/Q as received (GQRX-named, readable again), the audio as
   WAV or AAC (`.m4a`), into `~/Documents/data/radio/<year>/`.
-- SDRs: gain (automatic, the RTL-SDR tuner's values, Airspy stages) and
-  sample rate, changed while receiving.
+- SDRs: gain (automatic, the RTL-SDR tuner's values, Airspy stages), sample
+  rate and bias tee (power for an amplifier through the antenna cable; off
+  by default), changed while receiving.
 
 ## Download
 

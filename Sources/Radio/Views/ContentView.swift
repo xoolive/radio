@@ -476,7 +476,8 @@ struct Meter: View {
     }
 }
 
-/// Gain (auto, or the RTL-SDR tuner's values; Airspy stages) and sample rate.
+/// Gain (auto, or the RTL-SDR tuner's values; Airspy stages), bias tee and
+/// sample rate.
 struct SdrControls: View {
     @Bindable var model: RadioModel
     private let tunerGains = rtlsdrGains()
@@ -507,6 +508,11 @@ struct SdrControls: View {
                     stage("Mixer", \.mixer, 0...15)
                     stage("VGA", \.vga, 0...15)
                 }
+            }
+            Toggle("Bias tee", isOn: Binding(get: { model.biasTee }, set: { model.setBiasTee($0) }))
+                .help("Powers an amplifier (LNA) through the antenna cable, while listening")
+            if model.biasTee {
+                Text("DC voltage on the antenna connector while listening").font(.caption).foregroundStyle(.orange)
             }
             if model.isRTL, model.band == .dab {
                 HStack {

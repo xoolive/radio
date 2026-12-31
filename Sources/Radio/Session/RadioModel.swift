@@ -91,6 +91,10 @@ final class RadioModel {
         didSet { try? session?.setStereo(stereo: stereo) }
     }
     private(set) var gain: SdrGain = .auto
+    /// Power on the antenna connector while listening. Not remembered, and
+    /// off again for another source: the next antenna may not stand it.
+    private(set) var biasTee = false
+    @ObservationIgnored private var biasTeeTask: Task<Void, Never>?
     private(set) var error: String?
     /// What is going on besides decoding (an iCloud download).
     private(set) var notice: String?
@@ -222,6 +226,7 @@ final class RadioModel {
         stop()
         selection = source
         selectedDevice = device
+        biasTee = false
         fmRegion = FmRegion(rawValue: UserDefaults.standard.string(forKey: regionKey) ?? "") ?? .auto
         defer { loadStations() }
         switch source {
@@ -380,7 +385,7 @@ final class RadioModel {
                 retryLater("In use by \(holder.name)")
                 return
             }
-            input = uri
+            input = biasTee ? uri + (uri.contains("?") ? "&" : "?") + "bias_tee=1" : uri
         }
         let bridge = SessionBridge(model: self, player: player)
         do {
@@ -865,6 +870,28 @@ final class RadioModel {
         self.gain = gain
         guard let session else { return }
         Task.detached { try? session.setGain(gain: gain.setting) }
+    }
+
+    func setBiasTee(_ on: Bool) {
+        guard on != biasTee else { return }
+        biasTee = on
+        guard let session else { return }
+        // One at a time, for the last one asked to win.
+        biasTeeTask = Task.detached { [weak self, previous = biasTeeTask] in
+            await previous?.value
+            do {
+                try session.setBiasTee(on: on)
+            } catch {
+                await self?.biasTeeFailed(on, session, "\(error)")
+            }
+        }
+    }
+
+    /// The switch shows what the device does, not what was asked.
+    private func biasTeeFailed(_ on: Bool, _ session: RadioSession, _ message: String) {
+        guard self.session === session, biasTee == on else { return }
+        biasTee = !on
+        error = "Bias tee: \(message)"
     }
 
     func setSampleRate(_ rate: UInt32) {
