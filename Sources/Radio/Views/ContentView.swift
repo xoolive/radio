@@ -44,17 +44,22 @@ struct Sidebar: View {
                 ForEach(model.usb.receivers) { device in
                     // Held by another application: it cannot be opened here.
                     let holder = device.ownerProcess.flatMap { $0.pid == ProcessInfo.processInfo.processIdentifier ? nil : $0 }
+                    // What it receives here, else who holds it.
+                    let activity = model.activity(of: device)
+                    let status: String = activity ?? holder.map { "In use by \($0.name)" } ?? "Free"
                     VStack(alignment: .leading, spacing: 1) {
                         Label(device.sdr?.name ?? device.product, systemImage: "antenna.radiowaves.left.and.right")
-                        if let holder {
-                            Text("In use by \(holder.name)")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        }
-                        Text([device.serial.map { "serial \($0)" }, "port \(device.portPath)"].compactMap { $0 }.joined(separator: " · "))
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(activity == nil && holder != nil ? Color.orange : Color.secondary)
+                            .lineLimit(1)
+                        Text(device.location)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
+                    .help("\(status)\n\(device.location)")
                     .tag(RadioSource.device(device.locationID))
                     .contextMenu {
                         if let holder, let app = NSRunningApplication(processIdentifier: holder.pid) {

@@ -72,6 +72,20 @@ struct UsbDevice: Identifiable, Sendable, Equatable {
     }
 
     var portPath: String { "\(bus)-" + ports.map(String.init).joined(separator: ".") }
+    /// The serial number to show: an Airspy's descriptor is "AIRSPY SN:…",
+    /// and what follows is the number airspy_info prints.
+    var shownSerial: String? {
+        guard let serial, let prefix = serial.range(of: "SN:") else { return serial }
+        return String(serial[prefix.upperBound...])
+    }
+
+    /// Port, then serial number: the port always shows in a narrow list,
+    /// and tells apart two receivers with the same serial number. The same
+    /// line as in Travel.
+    var location: String {
+        ["port \(portPath)", shownSerial.flatMap { $0.isEmpty ? nil : "serial \($0)" }].compactMap { $0 }.joined(separator: " · ")
+    }
+
     var identifiers: String { String(format: "%04x:%04x", vendorID, productID) }
     var isHub: Bool { !children.isEmpty || product.localizedCaseInsensitiveContains("hub") }
 }

@@ -343,6 +343,31 @@ final class RadioModel {
         return usb.receivers.first { $0.locationID == location }
     }
 
+    /// What a receiver does here: the station, or waiting to open it again
+    /// (nil when another application holds it, or when it is not used).
+    func activity(of device: UsbDevice) -> String? {
+        guard selection == .device(device.locationID) else { return nil }
+        guard running else {
+            let held = device.ownerProcess.map { $0.pid != ProcessInfo.processInfo.processIdentifier } ?? false
+            return retrying && !held ? "Retrying…" : nil
+        }
+        let tuned: String
+        let name: String?
+        switch band {
+        case .fm:
+            tuned = String(format: "FM %.2f MHz", stationHz / 1e6)
+            name = rds?.station
+        case .dab:
+            tuned = dabChannel.map { "DAB \($0.name)" } ?? "DAB"
+            name = ensemble?.label
+        case .other:
+            tuned = String(format: "%.3f MHz", stationHz / 1e6)
+            name = nil
+        }
+        let shown = name?.trimmingCharacters(in: .whitespaces) ?? ""
+        return shown.isEmpty ? tuned : "\(tuned) · \(shown)"
+    }
+
     var isRTL: Bool { device?.sdr?.driver == "rtlsdr" }
     var isLive: Bool { if case .device = selection { true } else { false } }
 
