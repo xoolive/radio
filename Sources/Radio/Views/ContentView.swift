@@ -44,22 +44,24 @@ struct Sidebar: View {
                 ForEach(model.usb.receivers) { device in
                     // Held by another application: it cannot be opened here.
                     let holder = device.ownerProcess.flatMap { $0.pid == ProcessInfo.processInfo.processIdentifier ? nil : $0 }
-                    // What it receives here, else who holds it.
+                    // What it receives here, else who holds it; nothing when free.
                     let activity = model.activity(of: device)
-                    let status: String = activity ?? holder.map { "In use by \($0.name)" } ?? "Free"
+                    let status: String? = activity ?? holder.map { "In use by \($0.name)" }
                     VStack(alignment: .leading, spacing: 1) {
                         Label(device.sdr?.name ?? device.product, systemImage: "antenna.radiowaves.left.and.right")
-                        Text(status)
-                            .font(.caption)
-                            .foregroundStyle(activity == nil && holder != nil ? Color.orange : Color.secondary)
-                            .lineLimit(1)
+                        if let status {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(activity == nil ? Color.orange : Color.secondary)
+                                .lineLimit(1)
+                        }
                         Text(device.location)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .help("\(status)\n\(device.location)")
+                    .help([status, device.location].compactMap { $0 }.joined(separator: "\n"))
                     .tag(RadioSource.device(device.locationID))
                     .contextMenu {
                         if let holder, let app = NSRunningApplication(processIdentifier: holder.pid) {
